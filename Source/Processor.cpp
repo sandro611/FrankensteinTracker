@@ -439,16 +439,26 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         return {};
     }
 
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-    auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
-    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
+    // Everything needed is copied out under the lock and the lock is released
+    // before any file is written. Holding it across thirty-odd WAV writes would
+    // block the audio thread and cause a dropout during the export.
+    juce::AudioBuffer<float> audio;
+    double sampleRate = 44100.0;
+    SampleSettings settings;
     {
-        errorMessage = "Load a sample into this track first.";
-        return {};
+        const juce::SpinLock::ScopedLockType lock(sampleLock);
+        auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
+        if (sample == nullptr || sample->audio.getNumSamples() <= 0)
+        {
+            errorMessage = "Load a sample into this track first.";
+            return {};
+        }
+        audio = sample->audio;
+        sampleRate = sample->sampleRate;
     }
+    settings = getSampleSettings(channel);
 
-    const auto settings = getSampleSettings(channel);
-    const auto totalFrames = sample->audio.getNumSamples();
+    const auto totalFrames = audio.getNumSamples();
     const auto regionStart = juce::jlimit(0, totalFrames - 1, settings.startFrame);
     const auto regionEnd = juce::jlimit(regionStart + 1, totalFrames,
                                         settings.endFrame > 0 ? settings.endFrame : totalFrames);
@@ -460,7 +470,7 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         const auto fullFile = target.getChildFile(baseName + ".wav");
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::AudioFormatWriter> writer(
-            wav.createWriterFor(new juce::FileOutputStream(fullFile), sample->sampleRate, 2, 24, {}, 0));
+            wav.createWriterFor(new juce::FileOutputStream(fullFile), sampleRate, 2, 24, {}, 0));
         if (writer == nullptr)
         {
             errorMessage = "The sample could not be written.";
@@ -468,8 +478,8 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         }
 
         juce::AudioBuffer<float> region(2, regionEnd - regionStart);
-        region.copyFrom(0, 0, sample->audio, 0, regionStart, regionEnd - regionStart);
-        region.copyFrom(1, 0, sample->audio, 1, regionStart, regionEnd - regionStart);
+        region.copyFrom(0, 0, audio, 0, regionStart, regionEnd - regionStart);
+        region.copyFrom(1, 0, audio, 1, regionStart, regionEnd - regionStart);
         writer->writeFromAudioSampleBuffer(region, 0, region.getNumSamples());
         writer.reset();
     }
@@ -493,13 +503,13 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
 
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::AudioFormatWriter> writer(
-            wav.createWriterFor(new juce::FileOutputStream(chopFile), sample->sampleRate, 2, 24, {}, 0));
+            wav.createWriterFor(new juce::FileOutputStream(chopFile), sampleRate, 2, 24, {}, 0));
         if (writer == nullptr)
             continue;
 
         juce::AudioBuffer<float> chop(2, end - start);
-        chop.copyFrom(0, 0, sample->audio, 0, start, end - start);
-        chop.copyFrom(1, 0, sample->audio, 1, start, end - start);
+        chop.copyFrom(0, 0, audio, 0, start, end - start);
+        chop.copyFrom(1, 0, audio, 1, start, end - start);
         writer->writeFromAudioSampleBuffer(chop, 0, chop.getNumSamples());
         writer.reset();
         ++written;
