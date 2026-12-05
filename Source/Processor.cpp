@@ -37,7 +37,6 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
     : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       parameters(*this, nullptr, "FRANKENSTEIN", createParameterLayout())
 {
-    formatManager.registerBasicFormats();
     activeMidiNotes.fill(-1);
     voiceCursors.fill(0);
     for (int channel = 0; channel < channelCount; ++channel)
@@ -91,8 +90,6 @@ juce::String FrankensteinAudioProcessor::effectParameterName(int effect, int par
             return paramIndex == 0 ? "DRIVE" : (paramIndex == 1 ? "TONE" : "LEVEL");
         case granularEffect:
             return paramIndex == 0 ? "GRAIN" : (paramIndex == 1 ? "SPRAY" : "SHIMMER");
-        case timeStretchEffect:
-            return paramIndex == 0 ? "DEPTH" : (paramIndex == 1 ? "WINDOW" : "DRIFT");
         case reverseEffect:
             return paramIndex == 0 ? "XFADE" : (paramIndex == 1 ? "PRE" : "LEVEL");
         default:
@@ -126,17 +123,34 @@ void FrankensteinAudioProcessor::prepareToPlay(double sampleRate, int)
     lastPatternLength = 0;
     playingLine.store(-1, std::memory_order_relaxed);
 
-    // The delay lines are sized here rather than in the constructor, so that
-    // inserting the plugin into a host does not allocate several megabytes on
-    // the host's message thread.
-    for (auto& trackVoices : voices)
+    // The audio format readers are registered here rather than in the
+    // constructor: doing it at construction made the host's plugin load slow.
+    if (!formatsRegistered)
     {
-        for (auto& voice : trackVoices)
+        formatManager.registerBasicFormats();
+        formatsRegistered = true;
+    }
+
+    // Size the delay lines once, without a zeroing pass. resize() only does the
+    // allocation; every buffer is written before it is read, so there is no
+    // need to spend the load time clearing them.
+    if (voices[0][0].delayLeft.size() != static_cast<size_t>(delayBufferSize))
+    {
+        for (auto& trackVoices : voices)
         {
-            voice.delayLeft.assign(static_cast<size_t>(delayBufferSize), 0.0f);
-            voice.delayRight.assign(static_cast<size_t>(delayBufferSize), 0.0f);
-            voice.active = false;
+            for (auto& voice : trackVoices)
+            {
+                voice.delayLeft.resize(static_cast<size_t>(delayBufferSize));
+                voice.delayRight.resize(static_cast<size_t>(delayBufferSize));
+                voice.active = false;
+            }
         }
+    }
+    else
+    {
+        for (auto& trackVoices : voices)
+            for (auto& voice : trackVoices)
+                voice.active = false;
     }
 
     activeMidiNotes.fill(-1);
@@ -188,7 +202,7 @@ void FrankensteinAudioProcessor::setCell(int pattern, int channel, int line, Cel
     cell.slice = juce::jlimit(0, 31, cell.slice);
     for (auto& slot : cell.effects)
     {
-        slot.effect = juce::jlimit(noEffect, timeStretchEffect, slot.effect);
+        slot.effect = juce::jlimit(noEffect, granularEffect, slot.effect);
         slot.amount = juce::jlimit(0, 127, slot.amount);
         for (auto& param : slot.params)
             param = juce::jlimit(0, 127, param);
@@ -480,7 +494,7 @@ void FrankensteinAudioProcessor::setVoiceEffect(Voice& voice, int slot, int effe
                                                const std::array<int, effectParamCount - 1>& params)
 {
     slot = juce::jlimit(0, effectSlots - 1, slot);
-    effect = juce::jlimit(noEffect, timeStretchEffect, effect);
+    effect = juce::jlimit(noEffect, granularEffect, effect);
     amount = juce::jlimit(0, 127, amount);
 
     const auto previousEffect = voice.slotEffect[static_cast<size_t>(slot)];
@@ -522,19 +536,6 @@ void FrankensteinAudioProcessor::setVoiceEffect(Voice& voice, int slot, int effe
     voice.delayLength = juce::jlimit(512, delayBufferSize, delayLength);
     voice.delayWrite %= voice.delayLength;
 
-    auto stretch = 1.0;
-    for (int i = 0; i < effectSlots; ++i)
-    {
-        if (voice.slotEffect[static_cast<size_t>(i)] == timeStretchEffect)
-        {
-            const auto slotAmount = voice.slotAmount[static_cast<size_t>(i)];
-            const auto depth = voice.slotParams[static_cast<size_t>(i)][0];
-            const auto range = scaleParam(depth, 0.0, 1.0);
-            const auto raw = std::pow(2.0, (slotAmount - 64.0) / 64.0);
-            stretch = juce::jlimit(0.125, 8.0, 1.0 + (raw - 1.0) * juce::jmax(0.05, range));
-        }
-    }
-    voice.stretchRate = stretch;
 }
 
 void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi)
@@ -638,7 +639,6 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
             voice.slotAmount[static_cast<size_t>(slot)] = 64;
             voice.slotParams[static_cast<size_t>(slot)] = { { 64, 64, 64 } };
         }
-        voice.stretchRate = 1.0;
 
         for (int slot = 0; slot < effectSlots; ++slot)
             setVoiceEffect(voice, slot, cell.effects[static_cast<size_t>(slot)].effect,
@@ -674,7 +674,6 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
     auto inputRight = 0.0f;
 
     auto reverse = false;
-    auto stretched = false;
     auto granular = false;
     auto granularAmount = 64;
     auto granularGrain = 64;
@@ -691,10 +690,6 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         {
             reverse = true;
             reverseCrossfade = slotParams[0];
-        }
-        else if (slotEffect == timeStretchEffect && !stretched)
-        {
-            stretched = true;
         }
         else if (slotEffect == granularEffect && !granular)
         {
@@ -759,8 +754,7 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         // One advance per sample, then a single wrap or stop. O(1): earlier
         // revisions stepped towards the slice edge in a loop here, which spun
         // the audio thread and froze the host on transport start.
-        const auto advance = reverse ? -voice.playbackRate : voice.playbackRate;
-        voice.position += stretched ? advance * voice.stretchRate : advance;
+        voice.position += reverse ? -voice.playbackRate : voice.playbackRate;
 
         if (voice.position < static_cast<double>(voice.startSample)
             || voice.position >= static_cast<double>(voice.endSample))
@@ -1086,7 +1080,7 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                                     if (fields.size() > base + 1)
                                     {
                                         cell.effects[static_cast<size_t>(slot)].effect =
-                                            juce::jlimit(noEffect, timeStretchEffect, fields[base].getIntValue());
+                                            juce::jlimit(noEffect, granularEffect, fields[base].getIntValue());
                                         cell.effects[static_cast<size_t>(slot)].amount =
                                             juce::jlimit(0, 127, fields[base + 1].getIntValue());
                                     }

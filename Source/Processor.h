@@ -28,8 +28,7 @@ public:
     static constexpr int reverbEffect = 3;
     static constexpr int distortionEffect = 4;
     static constexpr int granularEffect = 5;
-    static constexpr int timeStretchEffect = 6;
-    static constexpr int effectCount = 7;
+    static constexpr int effectCount = 6;
 
     struct EffectSlot
     {
@@ -195,6 +194,7 @@ private:
     std::array<int, channelCount> activeMidiNotes {};
     std::atomic<int> playingLine { -1 };
 
+    bool formatsRegistered = false;
     double preparedSampleRate = 44100.0;
     double internalPpq = 0.0;
     int lastAbsoluteLine = -1;

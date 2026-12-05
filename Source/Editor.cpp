@@ -2,19 +2,19 @@
 
 namespace
 {
-const auto background = juce::Colour::fromRGB(14, 17, 21);
-const auto panel = juce::Colour::fromRGB(22, 26, 31);
-const auto panelRaised = juce::Colour::fromRGB(30, 35, 41);
-const auto lineColour = juce::Colour::fromRGB(49, 57, 65);
-const auto textColour = juce::Colour::fromRGB(218, 226, 232);
-const auto dimText = juce::Colour::fromRGB(124, 137, 148);
-const auto accent = juce::Colour::fromRGB(113, 226, 184);
-const auto warnColour = juce::Colour::fromRGB(255, 190, 105);
+const auto background = juce::Colour::fromRGB(9, 10, 12);
+const auto panel = juce::Colour::fromRGB(15, 17, 20);
+const auto panelRaised = juce::Colour::fromRGB(22, 25, 29);
+const auto lineColour = juce::Colour::fromRGB(33, 38, 44);
+const auto textColour = juce::Colour::fromRGB(196, 204, 212);
+const auto dimText = juce::Colour::fromRGB(96, 106, 116);
+const auto accent = juce::Colour::fromRGB(126, 214, 178);
+const auto warnColour = juce::Colour::fromRGB(214, 168, 106);
 const auto trackColours = std::array<juce::Colour, 8> {
-    juce::Colour::fromRGB(113, 226, 184), juce::Colour::fromRGB(114, 193, 255),
-    juce::Colour::fromRGB(255, 190, 105), juce::Colour::fromRGB(205, 154, 255),
-    juce::Colour::fromRGB(255, 127, 153), juce::Colour::fromRGB(112, 221, 216),
-    juce::Colour::fromRGB(255, 214, 117), juce::Colour::fromRGB(169, 190, 255)
+    juce::Colour::fromRGB(126, 214, 178), juce::Colour::fromRGB(122, 168, 208),
+    juce::Colour::fromRGB(208, 172, 122), juce::Colour::fromRGB(176, 152, 208),
+    juce::Colour::fromRGB(208, 138, 152), juce::Colour::fromRGB(122, 190, 188),
+    juce::Colour::fromRGB(206, 186, 132), juce::Colour::fromRGB(154, 172, 208)
 };
 
 juce::String parameterId(const juce::String& prefix, int index)
@@ -37,7 +37,7 @@ juce::StringArray makeLengthNames()
 
 juce::StringArray makeLineEffectNames()
 {
-    return { "Off", "Reverse", "Echo", "Reverb", "Distortion", "Granular", "Time Stretch" };
+    return { "Off", "Reverse", "Echo", "Reverb", "Distortion", "Granular" };
 }
 
 juce::String hexByte(int value)
@@ -54,7 +54,6 @@ juce::String effectCode(int effect)
         case FrankensteinAudioProcessor::reverbEffect: return "RVB";
         case FrankensteinAudioProcessor::distortionEffect: return "DST";
         case FrankensteinAudioProcessor::granularEffect: return "GRN";
-        case FrankensteinAudioProcessor::timeStretchEffect: return "TMS";
         default: return {};
     }
 }
@@ -102,7 +101,7 @@ void TrackerGrid::setNoteInput(int note, int velocity, int slice)
 void TrackerGrid::setEffectInput(int slot, int effect, int amount)
 {
     inputEffectSlot = juce::jlimit(0, FrankensteinAudioProcessor::effectSlots - 1, slot);
-    inputEffect = juce::jlimit(FrankensteinAudioProcessor::noEffect, FrankensteinAudioProcessor::timeStretchEffect, effect);
+    inputEffect = juce::jlimit(FrankensteinAudioProcessor::noEffect, FrankensteinAudioProcessor::granularEffect, effect);
     inputEffectAmount = juce::jlimit(0, 127, amount);
 }
 
@@ -1440,54 +1439,65 @@ void FrankensteinAudioProcessorEditor::styleCombo(juce::ComboBox& combo)
 void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
 {
     g.fillAll(background);
+
+    // Panel bands, at the same coordinates resized() lays its controls out in.
+    // Flat fills only: no borders, no gradients, so the grid stays the thing
+    // the eye lands on.
+    const auto width = static_cast<float>(getWidth() - 28);
+
     g.setColour(panel);
-    g.fillRoundedRectangle(14.0f, 12.0f, static_cast<float>(getWidth() - 28), 52.0f, 9.0f);
-    g.fillRoundedRectangle(14.0f, 122.0f, static_cast<float>(getWidth() - 28), 74.0f, 9.0f);
-    g.fillRoundedRectangle(14.0f, 203.0f, static_cast<float>(getWidth() - 28), 58.0f, 9.0f);
-    g.fillRoundedRectangle(14.0f, 266.0f, static_cast<float>(getWidth() - 28), 52.0f, 9.0f);
-    g.fillRoundedRectangle(14.0f, 323.0f, static_cast<float>(getWidth() - 28), 134.0f, 9.0f);
-    g.fillRoundedRectangle(14.0f, 462.0f, static_cast<float>(getWidth() - 28), 126.0f, 9.0f);
-    g.setColour(lineColour);
-    g.drawRoundedRectangle(14.5f, 12.5f, static_cast<float>(getWidth() - 29), 51.0f, 9.0f, 1.0f);
-    g.drawRoundedRectangle(14.5f, 122.5f, static_cast<float>(getWidth() - 29), 73.0f, 9.0f, 1.0f);
-    g.drawRoundedRectangle(14.5f, 203.5f, static_cast<float>(getWidth() - 29), 57.0f, 9.0f, 1.0f);
-    g.drawRoundedRectangle(14.5f, 266.5f, static_cast<float>(getWidth() - 29), 51.0f, 9.0f, 1.0f);
-    g.drawRoundedRectangle(14.5f, 323.5f, static_cast<float>(getWidth() - 29), 133.0f, 9.0f, 1.0f);
-    g.drawRoundedRectangle(14.5f, 462.5f, static_cast<float>(getWidth() - 29), 125.0f, 9.0f, 1.0f);
+    g.fillRoundedRectangle(14.0f, 10.0f, width, 48.0f, 6.0f);    // header
+    g.fillRoundedRectangle(14.0f, 60.0f, width, 52.0f, 6.0f);    // transport
+    g.fillRoundedRectangle(14.0f, 118.0f, width, 52.0f, 6.0f);   // sample row
+    g.fillRoundedRectangle(14.0f, 178.0f, width, 56.0f, 6.0f);   // track strips
+    g.fillRoundedRectangle(14.0f, 240.0f, width, 34.0f, 6.0f);   // clip launcher
+    g.fillRoundedRectangle(14.0f, 282.0f, width, 236.0f, 6.0f);  // effect section
+    g.fillRoundedRectangle(14.0f, 522.0f, width, 96.0f, 6.0f);   // sample edit
+
+    // A single accent rule down the left edge, the only saturated mark in the
+    // header.
     g.setColour(accent);
-    g.fillRoundedRectangle(22.0f, 22.0f, 4.0f, 28.0f, 2.0f);
+    g.fillRoundedRectangle(22.0f, 20.0f, 3.0f, 26.0f, 1.5f);
 }
+
 
 void FrankensteinAudioProcessorEditor::resized()
 {
-    brandLabel.setBounds(34, 16, 300, 27);
-    subtitleLabel.setBounds(36, 39, 400, 17);
+    const auto full = getWidth() - 28;
+    const auto left = 22;
 
-    runButton.setBounds(22, 79, 70, 31);
-    hostSyncButton.setBounds(100, 78, 96, 32);
-    patternLabel.setBounds(210, 70, 84, 14);
-    patternBox.setBounds(210, 84, 84, 31);
-    lengthLabel.setBounds(303, 70, 104, 14);
-    lengthBox.setBounds(303, 84, 104, 31);
-    tempoLabel.setBounds(418, 70, 150, 14);
-    tempoSlider.setBounds(418, 87, 176, 27);
-    masterLabel.setBounds(604, 70, 130, 14);
-    masterSlider.setBounds(604, 87, 142, 27);
-    noteLabel.setBounds(760, 70, 120, 14);
-    noteInputBox.setBounds(760, 84, 104, 31);
-    velocityLabel.setBounds(879, 70, 100, 14);
-    velocitySlider.setBounds(879, 87, 92, 27);
-    clearButton.setBounds(986, 84, 130, 31);
+    // ---- Header -------------------------------------------------
+    brandLabel.setBounds(34, 14, 320, 26);
+    subtitleLabel.setBounds(36, 36, 400, 15);
 
-    trackLabel.setBounds(22, 126, 100, 14);
-    selectedTrackBox.setBounds(22, 145, 96, 31);
-    loadSampleButton.setBounds(128, 145, 120, 31);
-    sampleNameLabel.setBounds(260, 145, 230, 31);
-    sliceLabel.setBounds(502, 126, 100, 14);
-    sliceBox.setBounds(502, 145, 94, 31);
-    chopButton.setBounds(606, 145, 130, 31);
-    waveform.setBounds(750, 132, juce::jmax(120, getWidth() - 775), 54);
+    // ---- Transport and globals ----------------------------------
+    runButton.setBounds(left, 74, 70, 30);
+    hostSyncButton.setBounds(100, 74, 100, 30);
+    patternLabel.setBounds(214, 64, 84, 12);
+    patternBox.setBounds(214, 78, 84, 28);
+    lengthLabel.setBounds(306, 64, 104, 12);
+    lengthBox.setBounds(306, 78, 104, 28);
+    tempoLabel.setBounds(420, 64, 150, 12);
+    tempoSlider.setBounds(420, 80, 170, 24);
+    masterLabel.setBounds(602, 64, 130, 12);
+    masterSlider.setBounds(602, 80, 140, 24);
+    noteLabel.setBounds(754, 64, 120, 12);
+    noteInputBox.setBounds(754, 78, 104, 28);
+    velocityLabel.setBounds(866, 64, 100, 12);
+    velocitySlider.setBounds(866, 80, 92, 24);
+    clearButton.setBounds(getWidth() - 156, 78, 134, 28);
 
+    // ---- Sample row ---------------------------------------------
+    trackLabel.setBounds(left, 122, 100, 12);
+    selectedTrackBox.setBounds(left, 138, 96, 28);
+    loadSampleButton.setBounds(126, 138, 118, 28);
+    sampleNameLabel.setBounds(252, 138, 220, 28);
+    sliceLabel.setBounds(482, 122, 100, 12);
+    sliceBox.setBounds(482, 138, 92, 28);
+    chopButton.setBounds(582, 138, 124, 28);
+    waveform.setBounds(716, 126, juce::jmax(140, getWidth() - 738), 42);
+
+    // ---- Track strips -------------------------------------------
     const auto viewportX = 20;
     const auto viewportWidth = getWidth() - 40;
     const auto lineNumberWidth = 54;
@@ -1496,68 +1506,92 @@ void FrankensteinAudioProcessorEditor::resized()
     {
         const auto index = static_cast<size_t>(track);
         const auto x = viewportX + lineNumberWidth + track * trackWidth;
-        trackLabels[index].setBounds(x + 4, 207, 72, 15);
-        trackMutes[index].setBounds(x + 3, 225, 27, 25);
-        trackGains[index].setBounds(x + 32, 224, juce::jmax(40, trackWidth - 38), 26);
+        trackLabels[index].setBounds(x + 4, 190, 72, 13);
+        trackMutes[index].setBounds(x + 3, 206, 26, 22);
+        trackGains[index].setBounds(x + 32, 205, juce::jmax(40, trackWidth - 38), 24);
     }
 
-    clipLabel.setBounds(22, 283, 140, 18);
-    const auto clipStartX = 170;
+    // ---- Clip launcher ------------------------------------------
+    clipLabel.setBounds(left, 250, 140, 14);
+    const auto clipStartX = 140;
     const auto clipGap = 3;
-    const auto clipWidth = juce::jmax(40, (getWidth() - clipStartX - 28 - (FrankensteinAudioProcessor::patternCount - 1) * clipGap)
+    const auto clipWidth = juce::jmax(34, (getWidth() - clipStartX - 28 - (FrankensteinAudioProcessor::patternCount - 1) * clipGap)
                                               / FrankensteinAudioProcessor::patternCount);
     for (int pattern = 0; pattern < FrankensteinAudioProcessor::patternCount; ++pattern)
-        clipButtons[static_cast<size_t>(pattern)].setBounds(clipStartX + pattern * (clipWidth + clipGap), 278, clipWidth, 28);
+        clipButtons[static_cast<size_t>(pattern)].setBounds(clipStartX + pattern * (clipWidth + clipGap), 246, clipWidth, 24);
 
-    effectSlotBox.setBounds(22, 337, 96, 26);
-    effectLabel.setBounds(128, 329, 92, 14);
-    lineEffectBox.setBounds(128, 343, 132, 26);
-    effectAmountLabel.setBounds(268, 329, 122, 14);
-    lineEffectAmountSlider.setBounds(268, 344, 170, 25);
-    selectedCellLabel.setBounds(446, 341, 190, 24);
-    writeEffectButton.setBounds(644, 339, 190, 29);
+    // ---- Effect section -----------------------------------------
+    // One labelled block per slot, stacked. Each row is: slot label,
+    // effect selector, amount, then the three shape controls beneath.
+    const auto effectTop = 292;
 
-    const auto paramWidth = 118;
+    effectSlotBox.setBounds(left, effectTop, 96, 26);
+    selectedCellLabel.setBounds(130, effectTop + 5, 200, 18);
+    writeEffectButton.setBounds(getWidth() - 244, effectTop, 222, 26);
+
+    const auto row1 = effectTop + 36;   // slot 1 controls
+    const auto row2 = row1 + 84;        // slot 2 controls
+
+    effectLabel.setBounds(104, row1 - 14, 92, 12);
+    lineEffectBox.setBounds(104, row1, 132, 25);
+    effectAmountLabel.setBounds(246, row1 - 14, 122, 12);
+    lineEffectAmountSlider.setBounds(246, row1 + 1, 140, 23);
+
+    const auto paramWidth = 128;
     for (int i = 0; i < FrankensteinAudioProcessor::effectParamCount - 1; ++i)
     {
         const auto index = static_cast<size_t>(i);
-        const auto x = 22 + i * paramWidth;
-        effectParamLabels[index].setBounds(x, 367, paramWidth - 6, 13);
-        effectParamSliders[index].setBounds(x, 381, paramWidth - 6, 22);
-
-        effectParamLabels2[index].setBounds(x, 429, paramWidth - 6, 13);
-        effectParamSliders2[index].setBounds(x, 443, paramWidth - 6, 22);
+        const auto x = 404 + i * paramWidth;
+        effectParamLabels[index].setBounds(x, row1 - 14, paramWidth - 8, 12);
+        effectParamSliders[index].setBounds(x, row1 + 1, paramWidth - 8, 23);
     }
 
-    hotkeyLabel.setBounds(380, 367, juce::jmax(200, getWidth() - 404), 28);
+    effectLabel2.setBounds(104, row2 - 14, 92, 12);
+    lineEffectBox2.setBounds(104, row2, 132, 25);
+    effectAmountLabel2.setBounds(246, row2 - 14, 122, 12);
+    lineEffectAmountSlider2.setBounds(246, row2 + 1, 140, 23);
 
-    effectLabel2.setBounds(128, 403, 92, 14);
-    lineEffectBox2.setBounds(128, 417, 132, 26);
-    effectAmountLabel2.setBounds(268, 403, 122, 14);
-    lineEffectAmountSlider2.setBounds(268, 418, 170, 25);
+    for (int i = 0; i < FrankensteinAudioProcessor::effectParamCount - 1; ++i)
+    {
+        const auto index = static_cast<size_t>(i);
+        const auto x = 404 + i * paramWidth;
+        effectParamLabels2[index].setBounds(x, row2 - 14, paramWidth - 8, 12);
+        effectParamSliders2[index].setBounds(x, row2 + 1, paramWidth - 8, 23);
+    }
 
-    editSectionLabel.setBounds(28, 468, getWidth() - 56, 14);
+    // Hotkey line sits under the second slot, inside the same panel.
+    hotkeyLabel.setBounds(104, row2 + 34, juce::jmax(240, getWidth() - 132), 14);
 
-    trimStartLabel.setBounds(28, 488, 170, 13);
-    trimStartSlider.setBounds(28, 502, 200, 22);
-    trimEndLabel.setBounds(240, 488, 170, 13);
-    trimEndSlider.setBounds(240, 502, 200, 22);
-    fadeInLabel.setBounds(452, 488, 170, 13);
-    fadeInSlider.setBounds(452, 502, 200, 22);
-    fadeOutLabel.setBounds(664, 488, 170, 13);
-    fadeOutSlider.setBounds(664, 502, 200, 22);
-    clearTrimButton.setBounds(876, 500, 130, 26);
+    // ---- Sample edit section ------------------------------------
+    const auto editTop = row2 + 62;
+    editSectionLabel.setBounds(28, editTop, getWidth() - 56, 13);
 
-    gainLabel.setBounds(28, 530, 130, 13);
-    gainSlider.setBounds(28, 544, 190, 22);
-    tuneLabel.setBounds(232, 530, 220, 13);
-    tuneSemiSlider.setBounds(232, 544, 190, 22);
-    tuneCentsSlider.setBounds(432, 544, 180, 22);
-    normalizeButton.setBounds(628, 542, 130, 26);
-    reverseSampleButton.setBounds(766, 542, 110, 26);
-    loopButton.setBounds(884, 542, 130, 26);
+    const auto editRow1 = editTop + 20;
+    const auto editRow2 = editRow1 + 40;
 
-    trackerViewport.setBounds(viewportX, 598, viewportWidth, juce::jmax(200, getHeight() - 632));
+    trimStartLabel.setBounds(28, editRow1 - 13, 190, 12);
+    trimStartSlider.setBounds(28, editRow1, 190, 22);
+    trimEndLabel.setBounds(228, editRow1 - 13, 190, 12);
+    trimEndSlider.setBounds(228, editRow1, 190, 22);
+    fadeInLabel.setBounds(428, editRow1 - 13, 190, 12);
+    fadeInSlider.setBounds(428, editRow1, 190, 22);
+    fadeOutLabel.setBounds(628, editRow1 - 13, 190, 12);
+    fadeOutSlider.setBounds(628, editRow1, 190, 22);
+    clearTrimButton.setBounds(getWidth() - 156, editRow1 - 3, 134, 24);
+
+    gainLabel.setBounds(28, editRow2 - 13, 130, 12);
+    gainSlider.setBounds(28, editRow2, 180, 22);
+    tuneLabel.setBounds(220, editRow2 - 13, 220, 12);
+    tuneSemiSlider.setBounds(220, editRow2, 180, 22);
+    tuneCentsSlider.setBounds(412, editRow2, 168, 22);
+    normalizeButton.setBounds(596, editRow2 - 3, 120, 24);
+    reverseSampleButton.setBounds(724, editRow2 - 3, 104, 24);
+    loopButton.setBounds(836, editRow2 - 3, 124, 24);
+
+    // ---- Grid ---------------------------------------------------
+    const auto gridTop = editRow2 + 34;
+    trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
-    footerLabel.setBounds(22, getHeight() - 27, getWidth() - 44, 20);
+    footerLabel.setBounds(22, getHeight() - 24, getWidth() - 44, 18);
 }
+
