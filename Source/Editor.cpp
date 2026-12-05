@@ -111,6 +111,11 @@ void TrackerGrid::updateRepaintTimer()
     startTimerHz(line >= 0 ? 30 : 8);
 }
 
+void TrackerGrid::timerCallback()
+{
+    updateRepaintTimer();
+}
+
 void TrackerGrid::setNoteInput(int note, int velocity, int slice)
 {
     inputNote = juce::jlimit(0, 127, note);
@@ -526,8 +531,8 @@ void SampleWaveformView::paint(juce::Graphics& g)
     // visible as context.
     const auto centreY = inner.getCentreY();
     const auto halfHeight = inner.getHeight() * 0.44f;
-    juce::Path outline;
     const auto steps = juce::jmax(2, static_cast<int>(inner.getWidth()));
+    juce::Path outlinePath;
     for (int i = 0; i < steps; ++i)
     {
         const auto fraction = static_cast<float>(i) / static_cast<float>(steps - 1);
@@ -538,19 +543,18 @@ void SampleWaveformView::paint(juce::Graphics& g)
         const auto step = juce::jmax(1, frames / juce::jmax(1, steps));
         for (int s = 0; s < 6 && frame + s * step < frames; ++s)
         {
-            peak = juce::jmax(peak, sample.buffer->getSample(0, juce::jlimit(0, frames - 1, frame + s * step)));
-            lowest = juce::jmin(lowest, sample.buffer->getSample(0, juce::jlimit(0, frames - 1, frame + s * step)));
+            const auto probe = juce::jlimit(0, frames - 1, frame + s * step);
+            peak = juce::jmax(peak, sample.buffer->getSample(0, probe));
+            lowest = juce::jmin(lowest, sample.buffer->getSample(0, probe));
         }
 
         const auto x = inner.getX() + fraction * inner.getWidth();
-        const auto yTop = centreY - peak * halfHeight;
-        const auto yBottom = centreY - lowest * halfHeight;
-        outline.startNewSubPath(x, yTop);
-        outline.lineTo(x, yBottom);
+        outlinePath.startNewSubPath(x, centreY - peak * halfHeight);
+        outlinePath.lineTo(x, centreY - lowest * halfHeight);
     }
 
     g.setColour(accent.withAlpha(0.75f));
-    g.strokePath(outline, juce::PathStrokeType(1.0f));
+    g.strokePath(outlinePath, juce::PathStrokeType(1.0f));
 
     // Slice markers, draggable.
     const auto sliceCount = juce::jmax(1, settings.slicePointCount - 1);
@@ -559,7 +563,7 @@ void SampleWaveformView::paint(juce::Graphics& g)
         const auto fraction = settings.slicePoints[static_cast<size_t>(i)];
         const auto x = inner.getX() + fraction * inner.getWidth();
         const auto isPlaying = i - 1 == sample.playingSlice;
-        g.setColour(isPlaying ? accent : juce::Colour::fromRGB(126, 214, 178).withAlpha(0.4f));
+        g.setColour(isPlaying ? accent : accent.withAlpha(0.4f));
         g.drawVerticalLine(static_cast<int>(x), inner.getY(), inner.getBottom());
     }
 
@@ -604,7 +608,7 @@ bool SampleWaveformView::hitTestMarker(juce::Point<int> position, int& markerInd
     for (int i = 0; i <= sliceCount; ++i)
     {
         const auto x = xForFraction(sample.settings.slicePoints[static_cast<size_t>(i)]);
-        const auto distance = std::abs(position.x - x);
+        const auto distance = std::abs(static_cast<float>(position.x) - x);
         if (distance < bestDistance)
         {
             bestDistance = distance;
@@ -674,8 +678,8 @@ void FrankensteinAudioProcessorEditor::styleSlider(juce::Slider& slider, const j
 {
     slider.setSliderStyle(juce::Slider::LinearHorizontal);
     slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 56, 18);
-    slider.setColour(juce::Slider::trackColourId, juce::Colour::fromRGB(126, 214, 178).withAlpha(0.5f));
-    slider.setColour(juce::Slider::thumbColourId, juce::Colour::fromRGB(126, 214, 178));
+    slider.setColour(juce::Slider::trackColourId, accent.withAlpha(0.5f));
+    slider.setColour(juce::Slider::thumbColourId, accent);
     slider.setColour(juce::Slider::textBoxTextColourId, textColour);
     slider.setColour(juce::Slider::textBoxBackgroundColourId, panelRaised);
     slider.setColour(juce::Slider::textBoxOutlineColourId, lineColour);
@@ -695,13 +699,13 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse),
       waveform(processorToUse)
 {
-    setSize(1280, 900);
+    setSize(1280, 720);
     setWantsKeyboardFocus(true);
 
-    addAndMakeVisible(gridViewport);
-    gridViewport.setViewedComponent(&grid, false);
-    gridViewport.setScrollBarsShown(true, false);
-    gridViewport.setScrollOnDragEnabled(false);
+    addAndMakeVisible(trackerViewport);
+    trackerViewport.setViewedComponent(&grid, false);
+    trackerViewport.setScrollBarsShown(true, false);
+    trackerViewport.setScrollOnDragEnabled(false);
 
     addAndMakeVisible(waveform);
     waveform.onEdit = [this] { refreshSampleControls(); };
@@ -717,8 +721,8 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     addAndMakeVisible(commandValueX);
     addAndMakeVisible(commandValueY);
 
-    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton,
-                          &libraryFolderButton, &libraryRefreshButton, &saveChopsButton })
+    {}
+    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
         button->setColour(juce::TextButton::textColourOffId, textColour);
@@ -727,19 +731,17 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     chopButton.setTooltip("Redistribute the slice markers evenly across the trimmed region");
     updateCommandButton.setTooltip("Overwrite the highlighted line with the chosen command and its values");
     writeCommandButton.setTooltip("Add the chosen command to the highlighted line, or clear it if it is already there");
-    libraryFolderButton.setTooltip("Choose the folder the sample library reads from");
-    libraryRefreshButton.setTooltip("Rescan the library folder");
-    saveChopsButton.setTooltip("Write the sample and one file per slice into the library folder");
-
-    setupLabel(libraryLabel, "SAMPLE LIBRARY  -  choose a folder to browse");
-    libraryList.setColour(juce::ListBox::backgroundColourId, panel);
-    libraryList.setColour(juce::ListBox::outlineColourId, lineColour);
-    libraryList.setOutlineThickness(1);
-    libraryList.setRowHeight(20);
-    addAndMakeVisible(libraryList);
 
     // Pattern copy: choose a source and a target, then copy the whole pattern.
-    setupLabel(copyLabel, "COPY PATTERN");
+    const auto setupCopyLabel = [this](juce::Label& label, const juce::String& text)
+    {
+        label.setText(text, juce::dontSendNotification);
+        label.setColour(juce::Label::textColourId, dimText);
+        label.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        label.setJustificationType(juce::Justification::centredLeft);
+        addAndMakeVisible(label);
+    };
+    setupCopyLabel(copyLabel, "COPY PATTERN");
     for (int pattern = 0; pattern < FrankensteinAudioProcessor::patternCount; ++pattern)
     {
         copyFromBox.addItem(juce::String(pattern + 1).paddedLeft('0', 2), pattern + 1);
@@ -754,9 +756,30 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     addAndMakeVisible(copyPatternButton);
     copyPatternButton.setColour(juce::TextButton::buttonColourId, panelRaised);
     copyPatternButton.setColour(juce::TextButton::textColourOffId, textColour);
+    copyPatternButton.onClick = [this]
+    {
+        grid.copyPatternToPattern(copyFromBox.getSelectedId() - 1, copyToBox.getSelectedId() - 1);
+        refreshClipButtons();
+    };
 
-    setupLabel(brandLabel, "FRANKENSTEIN TRACKER");
-    setupLabel(subtitleLabel, "SAMPLE TRACKER  -  8 TRACKS  -  ONE COMMAND COLUMN PER LINE");
+    brandLabel.setText("FRANKENSTEIN TRACKER", juce::dontSendNotification);
+    brandLabel.setColour(juce::Label::textColourId, textColour);
+    brandLabel.setFont(juce::Font(juce::FontOptions(20.0f, juce::Font::bold)));
+    addAndMakeVisible(brandLabel);
+    subtitleLabel.setText("SAMPLE TRACKER  -  8 TRACKS  -  ONE COMMAND COLUMN PER LINE", juce::dontSendNotification);
+    subtitleLabel.setColour(juce::Label::textColourId, dimText);
+    subtitleLabel.setFont(juce::Font(juce::FontOptions(10.0f)));
+    addAndMakeVisible(subtitleLabel);
+
+    auto setupLabel = [this](juce::Label& label, const juce::String& text)
+    {
+        label.setText(text, juce::dontSendNotification);
+        label.setColour(juce::Label::textColourId, dimText);
+        label.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        label.setJustificationType(juce::Justification::centredLeft);
+        addAndMakeVisible(label);
+    };
+
     setupLabel(patternLabel, "PATTERN");
     setupLabel(clipLabel, "CLIP LAUNCHER");
     setupLabel(effectLabel, "COMMAND");
@@ -770,20 +793,16 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setupLabel(tempoLabel, "TEMPO");
     setupLabel(masterLabel, "MASTER");
     setupLabel(sampleNameLabel, "No sample loaded");
-    setupLabel(editSectionLabel, "SAMPLE EDIT  —  DRAG ORANGE HANDLES TO TRIM, GREEN LINES TO SLICE");
+    setupLabel(lengthLabel, "LINES");
+    setupLabel(editSectionLabel, "SAMPLE EDIT  --  DRAG ORANGE HANDLES TO TRIM, GREEN LINES TO SLICE");
     setupLabel(trimStartLabel, "TRIM IN");
     setupLabel(trimEndLabel, "TRIM OUT");
     setupLabel(fadeInLabel, "FADE IN");
     setupLabel(fadeOutLabel, "FADE OUT");
     setupLabel(gainLabel, "GAIN");
     setupLabel(tuneLabel, "TUNE");
-    setupLabel(lengthLabel, "LINES");
-    setupLabel(footerLabel, "");
+    setupLabel(footerLabel, "CLICK: highlight line   DOUBLE CLICK: write / clear note   WHEEL: slice   SHIFT + WHEEL: transpose   RIGHT CLICK: clear cell");
     setupLabel(hotkeyLabel, "");
-
-    // The footer names the controls so the grid's mouse handling is discoverable.
-    footerLabel.setText("CLICK: highlight line   DOUBLE CLICK: write / clear note   WHEEL: slice   SHIFT + WHEEL: transpose   RIGHT CLICK: clear cell",
-                        juce::dontSendNotification);
 
     for (int track = 0; track < FrankensteinAudioProcessor::channelCount; ++track)
     {
@@ -872,7 +891,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     for (int track = 1; track <= FrankensteinAudioProcessor::channelCount; ++track)
         selectedTrackBox.addItem("Track " + juce::String(track).paddedLeft('0', 2), track);
     for (int count : { 1, 2, 4, 8, 16, 32 })
-        sliceBox.addItem(juce::String(count) + " slices", count == 1 ? 1 : (count == 2 ? 2 : (count == 4 ? 3 : (count == 8 ? 4 : (count == 16 ? 5 : 6)))));
+        sliceBox.addItem(juce::String(count) + " slices", sliceBox.getNumItems() + 1);
     for (const auto& name : makeCommandNames())
         commandBox.addItem(name, commandBox.getNumItems() + 1);
     for (int note = 0; note < 128; ++note)
@@ -918,9 +937,8 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     };
     sliceBox.onChange = [this]
     {
-        const auto selected = sliceBox.getSelectedId();
         static constexpr int choices[] { 1, 2, 4, 8, 16, 32 };
-        const auto count = choices[juce::jlimit(0, 5, selected - 1)];
+        const auto count = choices[juce::jlimit(0, 5, sliceBox.getSelectedId() - 1)];
         const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1, selectedTrackBox.getSelectedId() - 1);
         processor.setSliceCount(track, count);
         refreshSampleControls();
@@ -934,33 +952,17 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     grid.onCellSelected = [this](int line, int track) { refreshCellSelection(line, track); };
 
     loadSampleButton.onClick = [this] { chooseSampleFile(); };
-    libraryFolderButton.onClick = [this] { chooseLibraryFolder(); };
-    libraryRefreshButton.onClick = [this] { refreshLibraryList(); };
-    saveChopsButton.onClick = [this] { exportChops(); };
-
-    libraryModel = std::make_unique<LibraryListModel>(processor);
-    libraryModel->onEntryDoubleClicked = [this](const juce::String& name)
-    {
-        loadLibraryEntryNamed(name);
-    };
-    libraryList.setModel(libraryModel.get());
-    refreshLibraryList();
-
     chopButton.onClick = [this]
     {
+        static constexpr int choices[] { 1, 2, 4, 8, 16, 32 };
         const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1, selectedTrackBox.getSelectedId() - 1);
-        processor.setSliceCount(track, sliceBox.getSelectedId());
+        processor.setSliceCount(track, choices[juce::jlimit(0, 5, sliceBox.getSelectedId() - 1)]);
         waveform.repaint();
         grid.repaint();
         refreshSampleControls();
     };
     updateCommandButton.onClick = [this] { grid.applyCommandToSelectedLine(); };
     writeCommandButton.onClick = [this] { grid.toggleCommandOnSelectedLine(); };
-    copyPatternButton.onClick = [this]
-    {
-        grid.copyPatternToPattern(copyFromBox.getSelectedId() - 1, copyToBox.getSelectedId() - 1);
-        refreshClipButtons();
-    };
 
     normalizeButton.onClick = [this]
     {
@@ -988,7 +990,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         processor.setSampleSettings(track, settings);
     };
 
-    // Sample edit sliders write straight back into the track settings.
     trimStartSlider.onValueChange = [this] { commitSampleSettings(); };
     trimEndSlider.onValueChange = [this] { commitSampleSettings(); };
     fadeInSlider.onValueChange = [this] { commitSampleSettings(); };
@@ -1003,13 +1004,13 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 
     noteInputBox.onChange = [this]
     {
-        const auto note = noteInputBox.getSelectedId() - 1;
-        grid.setNoteInput(note, static_cast<int>(velocitySlider.getValue()), sliceBox.getSelectedId() - 1);
+        const auto note = juce::jlimit(0, 127, noteInputBox.getSelectedId() - 1);
+        grid.setNoteInput(note, static_cast<int>(velocitySlider.getValue()), juce::jmax(0, sliceBox.getSelectedId() - 1));
     };
     velocitySlider.onValueChange = [this]
     {
-        const auto note = noteInputBox.getSelectedId() - 1;
-        grid.setNoteInput(note, static_cast<int>(velocitySlider.getValue()), sliceBox.getSelectedId() - 1);
+        const auto note = juce::jlimit(0, 127, noteInputBox.getSelectedId() - 1);
+        grid.setNoteInput(note, static_cast<int>(velocitySlider.getValue()), juce::jmax(0, sliceBox.getSelectedId() - 1));
     };
 
     clearButton.onClick = [this]
@@ -1023,118 +1024,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     refreshCommandPanel();
     refreshClipButtons();
     refreshCellSelection(0, 0);
-}
-
-// ---- sample library panel -------------------------------------------------
-
-LibraryListModel::LibraryListModel(FrankensteinAudioProcessor& processorToUse)
-    : processor(processorToUse)
-{
-}
-
-int LibraryListModel::getNumRows()
-{
-    return processor.getLibraryEntries().size();
-}
-
-void LibraryListModel::paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected)
-{
-    if (row < 0 || row >= getNumRows())
-        return;
-
-    if (selected)
-    {
-        g.setColour(accent.withAlpha(0.18f));
-        g.fillRect(0, 0, width, height);
-    }
-
-    g.setColour(textColour);
-    g.setFont(juce::Font(juce::FontOptions(11.0f)));
-    g.drawText(processor.getLibraryEntries()[row], 6, 0, width - 12, height,
-               juce::Justification::centredLeft, true);
-}
-
-void LibraryListModel::listBoxItemDoubleClicked(int row, const juce::MouseEvent&)
-{
-    if (row < 0 || row >= getNumRows())
-        return;
-    if (onEntryDoubleClicked)
-        onEntryDoubleClicked(processor.getLibraryEntries()[row]);
-}
-
-void FrankensteinAudioProcessorEditor::refreshLibraryList()
-{
-    const auto folder = processor.getLibraryFolder();
-    libraryFolderButton.setButtonText(folder.isDirectory() ? folder.getFileName()
-                                                           : "LIBRARY FOLDER");
-
-    const auto entries = processor.getLibraryEntries();
-    libraryLabel.setText(entries.isEmpty()
-                             ? "SAMPLE LIBRARY  -  choose a folder to browse"
-                             : "SAMPLE LIBRARY  -  " + juce::String(entries.size())
-                                   + (entries.size() == 1 ? " file" : " files")
-                                   + "  -  double-click to load into the selected track",
-                         juce::dontSendNotification);
-    libraryList.updateContent();
-    libraryList.repaint();
-}
-
-void FrankensteinAudioProcessorEditor::chooseLibraryFolder()
-{
-    libraryChooser = std::make_unique<juce::FileChooser>("Choose the sample library folder",
-                                                         processor.getLibraryFolder(),
-                                                         juce::String(), true);
-    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
-    libraryChooser->launchAsync(juce::FileBrowserComponent::openMode
-                                    | juce::FileBrowserComponent::canSelectDirectories,
-                                [safeThis](const juce::FileChooser& chooser)
-    {
-        if (safeThis == nullptr)
-            return;
-
-        const auto folder = chooser.getResult();
-        if (!folder.isDirectory())
-            return;
-
-        safeThis->processor.setLibraryFolder(folder, true);
-        safeThis->refreshLibraryList();
-    });
-}
-
-void FrankensteinAudioProcessorEditor::loadLibraryEntryNamed(const juce::String& name)
-{
-    const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
-                                    selectedTrackBox.getSelectedId() - 1);
-    juce::String error;
-    if (!processor.loadLibraryEntry(track, name, error))
-    {
-        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                                               "Sample could not be loaded", error);
-        return;
-    }
-    refreshSampleControls();
-}
-
-void FrankensteinAudioProcessorEditor::exportChops()
-{
-    const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
-                                    selectedTrackBox.getSelectedId() - 1);
-    juce::String error;
-    const auto result = processor.exportCurrentSample(track, error);
-    if (result.isEmpty())
-    {
-        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                                               "Chops were not saved", error);
-        return;
-    }
-
-    // The export reports the folder it wrote to and how many chop files landed.
-    const auto folder = result.upToFirstOccurrenceOf("|", false, false);
-    const auto count = result.fromFirstOccurrenceOf("|", false, false);
-    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
-                                           "Chops saved",
-                                           count + " chop files written to\n" + folder);
-    refreshLibraryList();
 }
 
 void FrankensteinAudioProcessorEditor::chooseSampleFile()
@@ -1192,14 +1081,13 @@ void FrankensteinAudioProcessorEditor::refreshSampleEditLabels()
     const auto rate = sample.sampleRate > 0.0 ? sample.sampleRate : 44100.0;
 
     const auto trimInFrames = juce::jmax(0, settings.startFrame);
-    const auto trimOutFrames = settings.endFrame > 0 ? settings.endFrame : (sample.buffer != nullptr ? sample.buffer->getNumSamples() : 0);
-    const auto fadeInFrames = static_cast<int>(settings.fadeInFrames);
-    const auto fadeOutFrames = static_cast<int>(settings.fadeOutFrames);
+    const auto trimOutFrames = settings.endFrame > 0 ? settings.endFrame
+                                                     : (sample.buffer != nullptr ? sample.buffer->getNumSamples() : 0);
 
     trimStartLabel.setText("TRIM IN  " + formatSeconds(trimInFrames, rate), juce::dontSendNotification);
     trimEndLabel.setText("TRIM OUT  " + formatSeconds(trimOutFrames, rate), juce::dontSendNotification);
-    fadeInLabel.setText("FADE IN  " + formatSeconds(fadeInFrames, rate), juce::dontSendNotification);
-    fadeOutLabel.setText("FADE OUT  " + formatSeconds(fadeOutFrames, rate), juce::dontSendNotification);
+    fadeInLabel.setText("FADE IN  " + formatSeconds(static_cast<int>(settings.fadeInFrames), rate), juce::dontSendNotification);
+    fadeOutLabel.setText("FADE OUT  " + formatSeconds(static_cast<int>(settings.fadeOutFrames), rate), juce::dontSendNotification);
     gainLabel.setText("GAIN  " + juce::String(settings.gain, 2) + " x", juce::dontSendNotification);
     tuneLabel.setText("TUNE  " + juce::String(settings.tuneSemitones) + " st "
                       + juce::String(settings.tuneCents) + " c", juce::dontSendNotification);
@@ -1250,39 +1138,36 @@ void FrankensteinAudioProcessorEditor::refreshCommandPanel()
 {
     const auto selected = juce::jlimit(0, static_cast<int>(FrankensteinAudioProcessor::numCommands) - 1,
                                        commandBox.getSelectedId() - 1);
-    commandBox.setSelectedId(selected + 1, juce::dontSendNotification);
 
     grid.setCommandInput(static_cast<FrankensteinAudioProcessor::Command>(selected),
                          static_cast<int>(commandValueX.getValue()),
                          static_cast<int>(commandValueY.getValue()));
 
-    const auto letter = [](int command)
+    juce::String hint = "---";
+    switch (selected)
     {
-        switch (command)
-        {
-            case FrankensteinAudioProcessor::CmdArpeggio:  return "0xy  cycle x then y";
-            case FrankensteinAudioProcessor::CmdGlide:     return "Bxx  slide to next note";
-            case FrankensteinAudioProcessor::CmdVolume:    return "Cxy  set this step level";
-            case FrankensteinAudioProcessor::CmdRetrigger: return "Exy  x repeats over y rows";
-            case FrankensteinAudioProcessor::CmdVibrato:   return "4xy  pitch mod, x speed y depth";
-            case FrankensteinAudioProcessor::CmdTremolo:   return "7xy  level mod, x speed y depth";
-            case FrankensteinAudioProcessor::CmdOffset:    return "9xx  start into the slice";
-            case FrankensteinAudioProcessor::CmdPan:       return "Pxy  stereo position";
-            case FrankensteinAudioProcessor::CmdJump:      return "Jxx  jump to position";
-            case FrankensteinAudioProcessor::CmdBreak:     return "Fxx  break after row";
-            case FrankensteinAudioProcessor::CmdStretch:   return "Txy  x stretch  y grain";
-            default:                                       return "---";
-        }
-    };
+        case FrankensteinAudioProcessor::CmdArpeggio:  hint = "0xy  cycle x then y"; break;
+        case FrankensteinAudioProcessor::CmdGlide:     hint = "Bxx  slide to next note"; break;
+        case FrankensteinAudioProcessor::CmdVolume:    hint = "Cxy  set this step level"; break;
+        case FrankensteinAudioProcessor::CmdRetrigger: hint = "Exy  x repeats over y rows"; break;
+        case FrankensteinAudioProcessor::CmdVibrato:   hint = "4xy  pitch mod, x speed y depth"; break;
+        case FrankensteinAudioProcessor::CmdTremolo:   hint = "7xy  level mod, x speed y depth"; break;
+        case FrankensteinAudioProcessor::CmdOffset:    hint = "9xx  start into the slice"; break;
+        case FrankensteinAudioProcessor::CmdPan:       hint = "Pxy  stereo position"; break;
+        case FrankensteinAudioProcessor::CmdJump:      hint = "Jxx  jump to position"; break;
+        case FrankensteinAudioProcessor::CmdBreak:     hint = "Fxx  break after row"; break;
+        case FrankensteinAudioProcessor::CmdStretch:   hint = "Txy  x stretch  y grain"; break;
+        default: break;
+    }
 
-    selectedCellLabel.setText(juce::String("LINE ").paddedLeft(' ', 3)
-                              + juce::String(grid.getSelectedLine() + 1).paddedLeft('0', 3)
+    selectedCellLabel.setText("LINE " + juce::String(grid.getSelectedLine() + 1).paddedLeft('0', 3)
                               + "  /  TRACK " + juce::String(grid.getSelectedTrack() + 1).paddedLeft('0', 2)
-                              + "      " + commandLetter(commandBox.getSelectedId() - 1)
-                              + "      " + commandText(grid.getSelectedTrack() >= 0 ? FrankensteinAudioProcessor::CommandCell {} : FrankensteinAudioProcessor::CommandCell {}),
+                              + "        " + hint,
                               juce::dontSendNotification);
+}
 
-    juce::ignoreUnused(letter);
+void FrankensteinAudioProcessorEditor::commitCommand()
+{
 }
 
 void FrankensteinAudioProcessorEditor::refreshClipButtons()
@@ -1304,13 +1189,34 @@ void FrankensteinAudioProcessorEditor::refreshCellSelection(int line, int track)
                               juce::dontSendNotification);
 }
 
-void FrankensteinAudioProcessorEditor::setupLabel(juce::Label& label, const juce::String& text)
+bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
-    label.setText(text, juce::dontSendNotification);
-    label.setColour(juce::Label::textColourId, dimText);
-    label.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    label.setJustificationType(juce::Justification::centredLeft);
-    addAndMakeVisible(label);
+    if (key.getTextCharacter() == ' ')
+    {
+        runButton.triggerClick();
+        return true;
+    }
+    return false;
+}
+
+bool FrankensteinAudioProcessorEditor::keyStateChanged(bool)
+{
+    return false;
+}
+
+void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    g.fillAll(background);
+
+    g.setColour(panel);
+    g.fillRoundedRectangle(14.0f, 60.0f, static_cast<float>(getWidth() - 28), 56.0f, 4.0f);
+    g.fillRoundedRectangle(14.0f, 118.0f, static_cast<float>(getWidth() - 28), 122.0f, 4.0f);
+    g.fillRoundedRectangle(14.0f, 244.0f, static_cast<float>(getWidth() - 28), 92.0f, 4.0f);
+    g.fillRoundedRectangle(14.0f, 392.0f, static_cast<float>(getWidth() - 28), 100.0f, 4.0f);
+
+    g.setColour(lineColour);
+    g.drawHorizontalLine(60, 0.0f, static_cast<float>(getWidth()));
+    g.drawHorizontalLine(390, 0.0f, static_cast<float>(getWidth()));
 }
 
 void FrankensteinAudioProcessorEditor::resized()
@@ -1344,14 +1250,6 @@ void FrankensteinAudioProcessorEditor::resized()
     sliceBox.setBounds(482, 138, 92, 28);
     chopButton.setBounds(582, 138, 124, 28);
     waveform.setBounds(716, 126, juce::jmax(140, getWidth() - 738), 42);
-
-    // The sample library panel sits in the band between the sample edit
-    // controls and the tracker grid, which was empty.
-    libraryLabel.setBounds(26, 452, juce::jmax(200, getWidth() - 460), 13);
-    libraryFolderButton.setBounds(26, 468, 150, 26);
-    libraryRefreshButton.setBounds(182, 468, 90, 26);
-    saveChopsButton.setBounds(278, 468, 118, 26);
-    libraryList.setBounds(406, 452, juce::jmax(160, getWidth() - 432), 46);
 
     const auto viewportX = 20;
     const auto viewportWidth = getWidth() - 40;
@@ -1409,8 +1307,14 @@ void FrankensteinAudioProcessorEditor::resized()
     clearTrimButton.setBounds(838, 478, 110, 26);
     loopButton.setBounds(838, 508, 130, 26);
 
-    const auto gridTop = 502;
+    const auto gridTop = 560;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
+    grid.setSize(viewportWidth, TrackerGrid::headerHeight + FrankensteinAudioProcessor::lineCount * TrackerGrid::rowHeight);
 
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
+}
+
+juce::AudioProcessorEditor* FrankensteinAudioProcessor::createEditor()
+{
+    return new FrankensteinAudioProcessorEditor(*this);
 }
