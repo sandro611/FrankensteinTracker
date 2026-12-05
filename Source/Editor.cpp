@@ -943,7 +943,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 
     const auto updateCommandInput = [this]
     {
-        const auto command = commandBox.getSelectedId() - 1;
+        const auto command = static_cast<FrankensteinAudioProcessor::Command>(commandBox.getSelectedId() - 1);
         grid.setCommandInput(command, static_cast<int>(commandValueX.getValue()), static_cast<int>(commandValueY.getValue()));
     };
     commandBox.onChange = updateCommandInput;
@@ -1131,7 +1131,7 @@ void FrankensteinAudioProcessorEditor::commitCommand()
 {
     // The panel is the source of truth while editing; the grid holds what gets
     // written when Write Command is pressed.
-    grid.setCommandInput(commandBox.getSelectedId() - 1,
+    grid.setCommandInput(static_cast<FrankensteinAudioProcessor::Command>(commandBox.getSelectedId() - 1),
                          static_cast<int>(commandValueX.getValue()),
                          static_cast<int>(commandValueY.getValue()));
 }
