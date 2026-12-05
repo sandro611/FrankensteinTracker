@@ -1557,5 +1557,5 @@ void FrankensteinAudioProcessorEditor::resized()
     const auto gridTop = 502;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
-    footerLabel.setBounds(bounds.getX(), bounds.getBottom() - 24, bounds.getWidth() - 44, 18);
+    footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
 }
