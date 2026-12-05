@@ -121,6 +121,7 @@ public:
     int getPlayingLine() const { return playingLine.load(std::memory_order_relaxed); }
 
     bool loadSample(int channel, const juce::File& file, juce::String& errorMessage);
+    bool loadSample(int channel, const juce::File& file, juce::String& errorMessage, bool resetSettings);
     SampleView getSampleView(int channel) const;
 
     // The slice a track is currently sounding, or -1 when silent. Read by the
@@ -225,7 +226,6 @@ private:
 
     static void buildEqualSlicePoints(SampleSettings& settings, int sliceCount);
     static int sliceCountFromPoints(const SampleSettings& settings);
-
 
     mutable juce::SpinLock patternLock;
     PatternBank patternBank {};
