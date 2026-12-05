@@ -189,6 +189,14 @@ private:
         // Per-step output shaping.
         float stepGain = 1.0f;
         float pan = 0.5f;
+
+        // Slice mapping for the playback readout, carried per voice so the
+        // waveform highlight follows whichever voice is actually sounding.
+        std::array<float, maxSlices + 1> settingsSlicePoints {};
+        int settingsSlicePointCount = 0;
+        int playingSliceOut = -1;
+        float playingPositionOut = 0.0f;
+        bool publishReadout = false;
     };
 
     using Track = std::array<Cell, lineCount>;
