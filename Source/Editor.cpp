@@ -971,7 +971,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     saveChopsButton.setTooltip("Write the sample and one file per slice into the library folder");
 
     // The library panel: a folder button, a rescan, and the file list. It sits
-    // beside the waveform, which is why the waveform is a fixed width below.
+    // at the foot of the sample edit column, which is dead space.
     setupLabel(libraryLabel, "SAMPLE LIBRARY");
     libraryList.setColour(juce::ListBox::backgroundColourId, panel);
     libraryList.setColour(juce::ListBox::outlineColourId, lineColour);
@@ -1249,6 +1249,18 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     refreshCellSelection(grid.getSelectedLine(), grid.getSelectedTrack());
     refreshSampleControls();
     refreshCommandPanel();
+
+    // The project state is restored by the host after the editor is created, so
+    // the slice count read above is the default. Re-read it once the message
+    // loop has settled, which is when the restore has landed.
+    juce::Timer::callAfterDelay(200, [safeThis = juce::Component::SafePointer<FrankensteinAudioProcessorEditor>(this)]
+    {
+        if (safeThis == nullptr)
+            return;
+        const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
+                                        safeThis->selectedTrackBox.getSelectedId() - 1);
+        safeThis->sliceBox.setSelectedId(safeThis->processor.getSliceCount(track), juce::dontSendNotification);
+    });
 }
 
 void FrankensteinAudioProcessorEditor::commitCommand()
@@ -1279,6 +1291,13 @@ void FrankensteinAudioProcessorEditor::refreshCommandPanel()
 void FrankensteinAudioProcessorEditor::commitSampleSettings()
 {
     refreshSampleEditLabels();
+
+    // The slice count lives in the processor, so the box follows it rather than
+    // holding a stale value from construction.
+    const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
+                                    selectedTrackBox.getSelectedId() - 1);
+    sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
+
     waveform.repaint();
     grid.repaint();
 }
@@ -1354,6 +1373,9 @@ void FrankensteinAudioProcessorEditor::refreshSampleControls()
         control->setEnabled(hasSample);
 
     saveChopsButton.setEnabled(hasSample);
+
+    // Keep the slice box in step with whatever the processor now holds.
+    sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
 
     waveform.setTrack(track);
     waveform.repaint();
@@ -1589,7 +1611,7 @@ void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(14.0f, 178.0f, width, 56.0f, 6.0f);   // track strips
     g.fillRoundedRectangle(14.0f, 240.0f, width, 34.0f, 6.0f);   // clip launcher
     g.fillRoundedRectangle(14.0f, 282.0f, width, 100.0f, 6.0f);  // command column
-    g.fillRoundedRectangle(14.0f, 390.0f, width, 96.0f, 6.0f);   // sample edit
+    g.fillRoundedRectangle(14.0f, 390.0f, width, 108.0f, 6.0f);  // sample edit + library
 
     g.setColour(accent);
     g.fillRoundedRectangle(22.0f, 20.0f, 3.0f, 26.0f, 1.5f);
@@ -1625,15 +1647,7 @@ void FrankensteinAudioProcessorEditor::resized()
     sliceLabel.setBounds(482, 122, 100, 12);
     sliceBox.setBounds(482, 138, 92, 28);
     chopButton.setBounds(582, 138, 124, 28);
-
-    // The library panel shares the sample row with the waveform, so the
-    // waveform takes a fixed span and the list sits to its right.
-    waveform.setBounds(716, 126, 300, 42);
-    libraryLabel.setBounds(1030, 124, 150, 12);
-    libraryFolderButton.setBounds(1030, 138, 92, 26);
-    libraryRefreshButton.setBounds(1126, 138, 62, 26);
-    saveChopsButton.setBounds(1192, 138, 74, 26);
-    libraryList.setBounds(1030, 166, juce::jmax(120, getWidth() - 1044), 116);
+    waveform.setBounds(716, 126, juce::jmax(140, getWidth() - 738), 42);
 
     const auto viewportX = 20;
     const auto viewportWidth = getWidth() - 40;
@@ -1696,7 +1710,16 @@ void FrankensteinAudioProcessorEditor::resized()
     reverseSampleButton.setBounds(722, 470, 104, 24);
     loopButton.setBounds(834, 470, 124, 24);
 
-    const auto gridTop = 502;
+    // The library panel sits in the right-hand column of the sample edit block,
+    // which is empty from x 900 rightwards. Nothing else is placed there, so it
+    // cannot overlap another control.
+    libraryLabel.setBounds(900, 398, 170, 13);
+    libraryFolderButton.setBounds(900, 414, 118, 24);
+    libraryRefreshButton.setBounds(1024, 414, 74, 24);
+    saveChopsButton.setBounds(1104, 414, 110, 24);
+    libraryList.setBounds(900, 444, juce::jmax(170, getWidth() - 926), 56);
+
+    const auto gridTop = 510;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
