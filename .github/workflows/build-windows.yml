@@ -1,32 +1,42 @@
-name: Build FrankensteinTracker Windows VST3
+name: Build FrankensteinTracker2 Windows VST3
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   build:
-    name: Build x64 VST3
+    #  Pinned on purpose: windows-latest no longer installs Visual Studio 2022,
+    #  and this project is built against it locally. Pinning keeps CI and the
+    #  desktop on the same compiler.
     runs-on: windows-2022
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
 
-      - name: Configure Visual Studio x64 build
+    steps:
+      - uses: actions/checkout@v4
+
+      #  JUCE is fetched and compiled at configure time. Without this cache every
+      #  push rebuilds all of it from scratch.
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 
-      - name: Build Release plugin
+      - name: Build
         run: cmake --build build --config Release
 
-      - name: Upload VST3 bundle
+      #  Globbed rather than naming the folder, which follows the target name.
+      #  That is what broke the last run: it looked for FrankensteinTracker.vst3
+      #  in a FrankensteinTracker_artefacts folder, but the target is now
+      #  FrankensteinTracker2, so nothing matched.
+      - name: Upload VST3
         uses: actions/upload-artifact@v4
         with:
-          name: FrankensteinTracker-Windows-x64-VST3
-          path: build/FrankensteinTracker_artefacts/Release/VST3/FrankensteinTracker.vst3
+          name: FrankensteinTracker2-VST3
+          path: build/**/*.vst3
           if-no-files-found: error
