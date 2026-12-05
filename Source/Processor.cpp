@@ -1273,6 +1273,14 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     if (!tracker.isValid())
         return;
 
+    // An empty cell string means the host saved from an instance that had no
+    // pattern in it. Clearing the bank in that case throws away whatever is
+    // loaded and restores nothing, which is what made a project reopen with the
+    // same frozen notes every time. Only clear when there is something to load.
+    const auto encoded = tracker.getProperty("cells").toString();
+    if (encoded.isEmpty())
+        return;
+
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
         for (auto& pattern : patternBank)
@@ -1280,7 +1288,6 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                 for (auto& cell : track)
                     cell = {};
 
-        const auto encoded = tracker.getProperty("cells").toString();
         auto tokens = juce::StringArray::fromTokens(encoded, ",", "");
         for (const auto& token : tokens)
         {
