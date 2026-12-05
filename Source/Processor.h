@@ -144,6 +144,24 @@ public:
     juce::String exportCurrentSample(int channel, juce::String& errorMessage);
     juce::String libraryEntryBaseName(int channel) const;
 
+    //  ---- pattern files ----
+    //  A pattern saved to disk, independent of the host's project state. The
+    //  host does not reliably ask this plugin to save twice, so the pattern can
+    //  be written and read back through these instead.
+    static juce::File patternFolderSettingsFile();
+    juce::File getPatternFolder() const;
+    void setPatternFolder(const juce::File& folder, bool saveToDisk);
+    void restorePatternFolder();
+
+    //  Writes every non-empty cell, plus the pattern length and track settings,
+    //  to <folder>/<name>.fpat. Returns the full path, or empty on failure.
+    juce::String savePatternToFile(const juce::String& name, juce::String& errorMessage);
+
+    //  Reads a .fpat back. Replaces the current pattern bank.
+    bool loadPatternFromFile(const juce::File& file, juce::String& errorMessage);
+
+    juce::StringArray getPatternFileNames() const;
+
     void setSliceCount(int channel, int count);
     int getSliceCount(int channel) const;
 
@@ -260,6 +278,9 @@ private:
 
     mutable juce::SpinLock libraryLock;
     juce::File libraryFolder;
+
+    mutable juce::SpinLock patternLockFolder;
+    juce::File patternFolder;
 
     mutable juce::SpinLock settingsLock;
 

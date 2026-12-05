@@ -55,6 +55,7 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
     // The library folder is remembered across sessions and projects, so it is
     // read back at construction rather than stored in any project state.
     restoreLibraryFolder();
+    restorePatternFolder();
 }
 
 FrankensteinAudioProcessor::~FrankensteinAudioProcessor() = default;
@@ -537,6 +538,252 @@ juce::String FrankensteinAudioProcessor::libraryEntryBaseName(int channel) const
         base = "sample";
 
     return juce::File::createLegalFileName(base);
+}
+
+//  ---- pattern files -------------------------------------------------------
+
+//  A pattern written to disk, so it survives a host that does not ask this
+//  plugin to save more than once. The file is plain text: one line per
+//  non-empty cell, then the track settings. Easy to read, easy to diff.
+juce::File FrankensteinAudioProcessor::patternFolderSettingsFile()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+             .getChildFile("FrankensteinTracker")
+             .getChildFile("patterns.txt");
+}
+
+juce::File FrankensteinAudioProcessor::getPatternFolder() const
+{
+    const juce::SpinLock::ScopedLockType lock(patternLockFolder);
+    return patternFolder;
+}
+
+void FrankensteinAudioProcessor::setPatternFolder(const juce::File& folder, bool saveToDisk)
+{
+    {
+        const juce::SpinLock::ScopedLockType lock(patternLockFolder);
+        patternFolder = folder;
+    }
+
+    if (saveToDisk && folder.isDirectory())
+    {
+        const auto settings = patternFolderSettingsFile();
+        settings.getParentDirectory().createDirectory();
+        settings.replaceWithText(folder.getFullPathName());
+    }
+}
+
+void FrankensteinAudioProcessor::restorePatternFolder()
+{
+    const auto settings = patternFolderSettingsFile();
+    if (!settings.existsAsFile())
+        return;
+
+    const juce::File saved(settings.loadFileAsString().trim());
+    if (saved.isDirectory())
+        setPatternFolder(saved, false);
+}
+
+juce::String FrankensteinAudioProcessor::savePatternToFile(const juce::String& name, juce::String& errorMessage)
+{
+    const auto folder = getPatternFolder();
+    if (!folder.isDirectory())
+    {
+        errorMessage = "Choose a folder for pattern files first.";
+        return {};
+    }
+
+    auto base = name.trim();
+    if (base.isEmpty())
+        base = "pattern";
+    base = juce::File::createLegalFileName(base);
+
+    const auto file = folder.getChildFile(base + ".fpat");
+    juce::StringArray lines;
+
+    //  Header: the pattern number, the length and the slice count so a load
+    //  knows what it is getting.
+    lines.add("FT2PATTERN 1");
+    lines.add("pattern=" + juce::String(getCurrentPattern()));
+    lines.add("length=" + juce::String(getPatternLength()));
+
+    {
+        const juce::SpinLock::ScopedLockType lock(patternLock);
+        for (int p = 0; p < patternCount; ++p)
+            for (int t = 0; t < channelCount; ++t)
+                for (int l = 0; l < lineCount; ++l)
+                {
+                    const auto& cell = patternBank[static_cast<size_t>(p)]
+                                                  [static_cast<size_t>(t)]
+                                                  [static_cast<size_t>(l)];
+                    if (cell.note < 0 && cell.command.command == CmdNone)
+                        continue;
+
+                    lines.add("cell=" + juce::String(p) + "," + juce::String(t) + "," + juce::String(l)
+                              + "," + juce::String(cell.note) + "," + juce::String(cell.velocity)
+                              + "," + juce::String(cell.slice) + "," + juce::String(cell.command.command)
+                              + "," + juce::String(cell.command.valueX) + "," + juce::String(cell.command.valueY));
+                }
+    }
+
+    //  Track settings, so a load brings back the trim, slices and loop flag too.
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto settings = getSampleSettings(channel);
+        juce::String points;
+        for (int i = 0; i < settings.slicePointCount; ++i)
+            points << juce::String(settings.slicePoints[static_cast<size_t>(i)], 6) << ",";
+
+        lines.add("track=" + juce::String(channel)
+                  + "," + getSamplePath(channel)
+                  + "," + juce::String(settings.startFrame)
+                  + "," + juce::String(settings.endFrame)
+                  + "," + juce::String(settings.gain)
+                  + "," + juce::String(settings.fadeInFrames)
+                  + "," + juce::String(settings.fadeOutFrames)
+                  + "," + juce::String(settings.reverse ? 1 : 0)
+                  + "," + juce::String(settings.loopSlices ? 1 : 0)
+                  + "," + points);
+    }
+
+    if (!file.replaceWithText(lines.joinIntoString("\n")))
+    {
+        errorMessage = "The pattern file could not be written.";
+        return {};
+    }
+
+    errorMessage.clear();
+    return file.getFullPathName();
+}
+
+bool FrankensteinAudioProcessor::loadPatternFromFile(const juce::File& file, juce::String& errorMessage)
+{
+    if (!file.existsAsFile())
+    {
+        errorMessage = "That pattern file is not there.";
+        return false;
+    }
+
+    const auto lines = juce::StringArray::fromLines(file.loadFileAsString());
+    if (lines.isEmpty() || !lines[0].startsWith("FT2PATTERN"))
+    {
+        errorMessage = "That is not a pattern file for this plugin.";
+        return false;
+    }
+
+    //  Collect first, then apply, so a half-read file cannot leave the pattern
+    //  in a worse state than it started.
+    juce::StringArray cellLines, trackLines;
+    int savedPattern = -1, savedLength = 0;
+
+    for (const auto& line : lines)
+    {
+        if (line.startsWith("pattern="))
+            savedPattern = line.fromFirstOccurrenceOf("pattern=", false, false).getIntValue();
+        else if (line.startsWith("length="))
+            savedLength = line.fromFirstOccurrenceOf("length=", false, false).getIntValue();
+        else if (line.startsWith("cell="))
+            cellLines.add(line.fromFirstOccurrenceOf("cell=", false, false));
+        else if (line.startsWith("track="))
+            trackLines.add(line.fromFirstOccurrenceOf("track=", false, false));
+    }
+
+    {
+        const juce::SpinLock::ScopedLockType lock(patternLock);
+        for (auto& pattern : patternBank)
+            for (auto& track : pattern)
+                for (auto& cell : track)
+                    cell = {};
+
+        for (const auto& entry : cellLines)
+        {
+            auto f = juce::StringArray::fromTokens(entry, ",", "");
+            if (f.size() < 9)
+                continue;
+
+            const auto p = f[0].getIntValue(), t = f[1].getIntValue(), l = f[2].getIntValue();
+            if (p < 0 || p >= patternCount || t < 0 || t >= channelCount || l < 0 || l >= lineCount)
+                continue;
+
+            Cell cell;
+            cell.note = f[3].getIntValue();
+            cell.velocity = f[4].getIntValue();
+            cell.slice = f[5].getIntValue();
+            cell.command.command = f[6].getIntValue();
+            cell.command.valueX = f[7].getIntValue();
+            cell.command.valueY = f[8].getIntValue();
+            patternBank[static_cast<size_t>(p)][static_cast<size_t>(t)][static_cast<size_t>(l)] = cell;
+        }
+    }
+
+    //  Track settings, applied after any sample is loaded so nothing resets them.
+    for (const auto& entry : trackLines)
+    {
+        auto f = juce::StringArray::fromTokens(entry, ",", "");
+        if (f.size() < 10)
+            continue;
+
+        const auto channel = f[0].getIntValue();
+        if (channel < 0 || channel >= channelCount)
+            continue;
+
+        SampleSettings settings;
+        const juce::File sampleFile(f[1]);
+        if (f[1].isNotEmpty() && sampleFile.existsAsFile())
+        {
+            juce::String error;
+            loadSample(channel, sampleFile, error, false);
+        }
+
+        settings.startFrame = f[2].getIntValue();
+        settings.endFrame = f[3].getIntValue();
+        settings.gain = f[4].getFloatValue();
+        settings.fadeInFrames = f[5].getFloatValue();
+        settings.fadeOutFrames = f[6].getFloatValue();
+        settings.reverse = f[7].getIntValue() != 0;
+        settings.loopSlices = f[8].getIntValue() != 0;
+
+        auto points = juce::StringArray::fromTokens(f[9], ",", "");
+        settings.slicePointCount = juce::jlimit(2, maxSlices + 1, points.size());
+        for (int i = 0; i < settings.slicePointCount && i < points.size(); ++i)
+            settings.slicePoints[static_cast<size_t>(i)] = points[i].getFloatValue();
+        settings.slicePoints[0] = 0.0f;
+        settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
+
+        setSampleSettings(channel, settings);
+    }
+
+    //  Put the transport back where it was.
+    if (savedPattern >= 0 && savedPattern < patternCount)
+        if (auto* p = parameters.getParameter("pattern"))
+            p->setValueNotifyingHost(static_cast<float>(savedPattern)
+                                     / static_cast<float>(patternCount - 1));
+
+    if (savedLength > 0)
+        if (auto* p = parameters.getParameter("length"))
+        {
+            static constexpr int lengths[] { 16, 32, 64, 128 };
+            for (int i = 0; i < 4; ++i)
+                if (lengths[i] == savedLength)
+                    p->setValueNotifyingHost(static_cast<float>(i) / 3.0f);
+        }
+
+    errorMessage.clear();
+    return true;
+}
+
+juce::StringArray FrankensteinAudioProcessor::getPatternFileNames() const
+{
+    const auto folder = getPatternFolder();
+    if (!folder.isDirectory())
+        return {};
+
+    juce::StringArray names;
+    for (const auto& item : juce::RangedDirectoryIterator(folder, false, "*.fpat", juce::File::findFiles))
+        names.add(item.getFile().getFileNameWithoutExtension());
+
+    names.sort(true);
+    return names;
 }
 
 void FrankensteinAudioProcessor::buildEqualSlicePoints(SampleSettings& settings, int sliceCount)

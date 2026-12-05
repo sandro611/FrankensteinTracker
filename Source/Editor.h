@@ -138,6 +138,9 @@ private:
     void chooseLibraryFolder();
     void loadLibraryEntryNamed(const juce::String& name);
     void exportChops();
+    void choosePatternFolder();
+    void savePattern();
+    void loadPattern();
 
     void refreshEverythingFromProcessor();
     void refreshCommandPanel();
@@ -149,6 +152,8 @@ private:
     SampleWaveformView waveform;
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<juce::FileChooser> libraryChooser;
+    std::unique_ptr<juce::FileChooser> patternChooser;
+    std::unique_ptr<juce::FileChooser> patternLoadChooser;
     std::unique_ptr<LibraryListModel> libraryModel;
 
     juce::TextButton runButton { "RUN" };
@@ -183,6 +188,9 @@ private:
     juce::TextButton libraryFolderButton { "LIB FOLDER" };
     juce::TextButton libraryRefreshButton { "SCAN" };
     juce::TextButton saveChopsButton { "SAVE CHOPS" };
+    juce::TextButton patternFolderButton { "PATTERN FOLDER" };
+    juce::TextButton savePatternButton { "SAVE PATTERN" };
+    juce::TextButton loadPatternButton { "LOAD PATTERN" };
     juce::TextButton chopButton { "EVEN SLICES" };
     juce::TextButton clearButton { "CLEAR PATTERN" };
     juce::TextButton writeCommandButton { "WRITE COMMAND" };

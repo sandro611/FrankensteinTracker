@@ -919,7 +919,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     loopButton.setTooltip("When off, a slice plays once and stops instead of sustaining");
     addAndMakeVisible(loopButton);
 
-    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton, &libraryFolderButton, &libraryRefreshButton, &saveChopsButton })
+    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton, &libraryFolderButton, &libraryRefreshButton, &saveChopsButton, &patternFolderButton, &savePatternButton, &loadPatternButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
         button->setColour(juce::TextButton::textColourOffId, textColour);
@@ -931,6 +931,9 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     libraryFolderButton.setTooltip("Choose the folder the sample library reads from");
     libraryRefreshButton.setTooltip("Rescan the library folder");
     saveChopsButton.setTooltip("Write the sample and one file per slice into the library folder");
+    patternFolderButton.setTooltip("Choose the folder pattern files are saved into and loaded from");
+    savePatternButton.setTooltip("Write the current pattern to a file, so it survives closing the project");
+    loadPatternButton.setTooltip("Read a pattern file back into the plugin");
 
     // The library panel: a folder button, a rescan, and the file list. It sits
     // beside the waveform, which is why the waveform is a fixed width below.
@@ -1169,6 +1172,9 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     libraryFolderButton.onClick = [this] { chooseLibraryFolder(); };
     libraryRefreshButton.onClick = [this] { refreshLibraryList(); };
     saveChopsButton.onClick = [this] { exportChops(); };
+    patternFolderButton.onClick = [this] { choosePatternFolder(); };
+    savePatternButton.onClick = [this] { savePattern(); };
+    loadPatternButton.onClick = [this] { loadPattern(); };
 
     libraryModel = std::make_unique<LibraryListModel>(processor);
     libraryModel->onEntryDoubleClicked = [this](const juce::String& name)
@@ -1468,6 +1474,104 @@ void FrankensteinAudioProcessorEditor::exportChops()
     refreshLibraryList();
 }
 
+// ---- pattern files --------------------------------------------------------
+
+void FrankensteinAudioProcessorEditor::choosePatternFolder()
+{
+    patternChooser = std::make_unique<juce::FileChooser>("Choose the folder for pattern files",
+                                                         processor.getPatternFolder(),
+                                                         juce::String(), true);
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    patternChooser->launchAsync(juce::FileBrowserComponent::openMode
+                                    | juce::FileBrowserComponent::canSelectDirectories,
+                                [safeThis](const juce::FileChooser& chooser)
+    {
+        if (safeThis == nullptr)
+            return;
+
+        const auto folder = chooser.getResult();
+        if (!folder.isDirectory())
+            return;
+
+        safeThis->processor.setPatternFolder(folder, true);
+        safeThis->patternFolderButton.setButtonText(folder.getFileName());
+    });
+}
+
+void FrankensteinAudioProcessorEditor::savePattern()
+{
+    // The name is asked for rather than guessed, so two patterns can live side
+    // by side in the folder.
+    auto* window = new juce::AlertWindow("Save pattern",
+                                         "Name for this pattern file:",
+                                         juce::MessageBoxIconType::NoIcon);
+    window->addTextEditor("name", "pattern", juce::String());
+    window->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    window->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    window->enterModalState(true, juce::ModalCallbackFunction::create(
+        [safeThis, window](int result)
+        {
+            std::unique_ptr<juce::AlertWindow> owned(window);
+            if (safeThis == nullptr || result == 0)
+                return;
+
+            const auto name = owned->getTextEditorContents("name");
+            juce::String error;
+            const auto written = safeThis->processor.savePatternToFile(name, error);
+
+            if (written.isEmpty())
+            {
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                       "Pattern was not saved", error);
+                return;
+            }
+
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                                   "Pattern saved", written);
+        }), true);
+}
+
+void FrankensteinAudioProcessorEditor::loadPattern()
+{
+    const auto folder = processor.getPatternFolder();
+    if (!folder.isDirectory())
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                               "No pattern folder",
+                                               "Choose a folder for pattern files first.");
+        return;
+    }
+
+    patternLoadChooser = std::make_unique<juce::FileChooser>("Load a pattern file",
+                                                             folder,
+                                                             "*.fpat");
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    patternLoadChooser->launchAsync(juce::FileBrowserComponent::openMode
+                                        | juce::FileBrowserComponent::canSelectFiles,
+                                    [safeThis](const juce::FileChooser& chooser)
+    {
+        if (safeThis == nullptr)
+            return;
+
+        const auto file = chooser.getResult();
+        if (!file.existsAsFile())
+            return;
+
+        juce::String error;
+        if (!safeThis->processor.loadPatternFromFile(file, error))
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                   "Pattern was not loaded", error);
+            return;
+        }
+
+        // Everything on screen is stale now, so re-read the lot.
+        safeThis->refreshEverythingFromProcessor();
+    });
+}
+
 void FrankensteinAudioProcessorEditor::chooseSampleFile()
 {
     const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1, selectedTrackBox.getSelectedId() - 1);
@@ -1697,7 +1801,13 @@ void FrankensteinAudioProcessorEditor::resized()
     saveChopsButton.setBounds(libX + 174, 414, 90, 24);
     libraryList.setBounds(libX, 444, juce::jmax(140, libRight - libX), 50);
 
-    const auto gridTop = 502;
+    // Pattern files get their own row under the library panel, so the two do
+    // not compete for the same space.
+    patternFolderButton.setBounds(26, 502, 132, 26);
+    savePatternButton.setBounds(166, 502, 132, 26);
+    loadPatternButton.setBounds(306, 502, 132, 26);
+
+    const auto gridTop = 540;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
