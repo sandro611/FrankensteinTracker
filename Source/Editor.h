@@ -9,11 +9,8 @@ public:
     explicit TrackerGrid(FrankensteinAudioProcessor& processorToUse);
 
     void setNoteInput(int note, int velocity, int slice);
-    void setEffectInput(int slot, int effect, int amount);
-    void setEffectParams(int slot, const std::array<int, FrankensteinAudioProcessor::effectParamCount - 1>& params);
-    void applyEffectToSelectedLine();
-
-    bool applyEffectSlotToSelectedLine(int slot);
+    void setCommandInput(int command, int valueX, int valueY);
+    void applyCommandToSelectedLine();
 
     void setSelectedTrack(int track);
     void setSelectedLine(int line);
@@ -46,10 +43,7 @@ private:
     int inputNote = 60;
     int inputVelocity = 100;
     int inputSlice = 0;
-    int inputEffectSlot = 0;
-    int inputEffect = FrankensteinAudioProcessor::noEffect;
-    int inputEffectAmount = 64;
-    std::array<int, FrankensteinAudioProcessor::effectParamCount - 1> inputEffectParams { 64, 64, 64 };
+    FrankensteinAudioProcessor::CommandCell inputCommand {};
     int selectedTrack = 0;
     int selectedLine = 0;
 
@@ -90,6 +84,7 @@ private:
 
     int draggingMarker = -1;
     int hoverMarker = -1;
+    int playingSliceShown = -1;
 };
 
 class FrankensteinAudioProcessorEditor final : public juce::AudioProcessorEditor
@@ -118,9 +113,8 @@ private:
     void commitSampleSettings();
     void chooseSampleFile();
 
-    void refreshEffectSlotPanel();
-    void commitEffectSlot(int slot);
-    void updateEffectParamLabels(int slot);
+    void refreshCommandPanel();
+    void commitCommand();
 
     FrankensteinAudioProcessor& processor;
     TrackerGrid grid;
@@ -137,16 +131,9 @@ private:
     juce::ComboBox sliceBox;
     juce::ComboBox noteInputBox;
 
-    juce::ComboBox effectSlotBox;
-    juce::ComboBox lineEffectBox;
-    juce::Slider lineEffectAmountSlider;
-    std::array<juce::Slider, FrankensteinAudioProcessor::effectParamCount - 1> effectParamSliders {};
-    std::array<juce::Label, FrankensteinAudioProcessor::effectParamCount - 1> effectParamLabels {};
-
-    juce::ComboBox lineEffectBox2;
-    juce::Slider lineEffectAmountSlider2;
-    std::array<juce::Slider, FrankensteinAudioProcessor::effectParamCount - 1> effectParamSliders2 {};
-    std::array<juce::Label, FrankensteinAudioProcessor::effectParamCount - 1> effectParamLabels2 {};
+    juce::ComboBox commandBox;
+    juce::Slider commandValueX;
+    juce::Slider commandValueY;
 
     juce::Slider trimStartSlider;
     juce::Slider trimEndSlider;
@@ -166,16 +153,15 @@ private:
     juce::TextButton loadSampleButton { "LOAD SAMPLE" };
     juce::TextButton chopButton { "EVEN SLICES" };
     juce::TextButton clearButton { "CLEAR PATTERN" };
-    juce::TextButton writeEffectButton { "WRITE FX TO LINE" };
+    juce::TextButton writeCommandButton { "WRITE COMMAND" };
 
     juce::Label brandLabel;
     juce::Label subtitleLabel;
     juce::Label patternLabel;
     juce::Label clipLabel;
     juce::Label effectLabel;
-    juce::Label effectAmountLabel;
-    juce::Label effectLabel2;
-    juce::Label effectAmountLabel2;
+    juce::Label commandValueXLabel;
+    juce::Label commandValueYLabel;
     juce::Label selectedCellLabel;
     juce::Label lengthLabel;
     juce::Label trackLabel;

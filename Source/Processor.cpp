@@ -75,35 +75,25 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
     return { layout.begin(), layout.end() };
 }
 
-juce::String FrankensteinAudioProcessor::effectParameterName(int effect, int paramIndex)
+juce::String FrankensteinAudioProcessor::commandName(int command)
 {
-    if (paramIndex < 0 || paramIndex >= effectParamCount - 1)
-        return {};
-
-    switch (effect)
+    switch (command)
     {
-        case echoEffect:
-            return paramIndex == 0 ? "DELAY" : (paramIndex == 1 ? "FEEDBACK" : "SPREAD");
-        case reverbEffect:
-            return paramIndex == 0 ? "SIZE" : (paramIndex == 1 ? "DAMP" : "SPREAD");
-        case distortionEffect:
-            return paramIndex == 0 ? "DRIVE" : (paramIndex == 1 ? "TONE" : "LEVEL");
-        case granularEffect:
-            return paramIndex == 0 ? "GRAIN" : (paramIndex == 1 ? "SPRAY" : "SHIMMER");
-        case reverseEffect:
-            return paramIndex == 0 ? "XFADE" : (paramIndex == 1 ? "PRE" : "LEVEL");
-        default:
-            return "PARAM " + juce::String(paramIndex + 1);
+        case CmdArpeggio:  return "Arpeggio";
+        case CmdGlide:     return "Glide";
+        case CmdVolume:    return "Volume";
+        case CmdRetrigger: return "Retrigger";
+        case CmdVibrato:   return "Vibrato";
+        case CmdTremolo:   return "Tremolo";
+        case CmdOffset:    return "Offset";
+        case CmdPan:       return "Pan";
+        case CmdJump:      return "Jump";
+        case CmdBreak:     return "Break";
+        default:           return "None";
     }
 }
 
-double FrankensteinAudioProcessor::scaleParam(int value, double minimum, double maximum, bool logarithmic)
-{
-    const auto normalised = juce::jlimit(0.0, 1.0, static_cast<double>(juce::jlimit(0, 127, value)) / 127.0);
-    if (logarithmic && minimum > 0.0)
-        return minimum * std::pow(maximum / minimum, normalised);
-    return minimum + (maximum - minimum) * normalised;
-}
+
 
 void FrankensteinAudioProcessor::initialiseEmptyPatterns()
 {
@@ -131,27 +121,9 @@ void FrankensteinAudioProcessor::prepareToPlay(double sampleRate, int)
         formatsRegistered = true;
     }
 
-    // Size the delay lines once, without a zeroing pass. resize() only does the
-    // allocation; every buffer is written before it is read, so there is no
-    // need to spend the load time clearing them.
-    if (voices[0][0].delayLeft.size() != static_cast<size_t>(delayBufferSize))
-    {
-        for (auto& trackVoices : voices)
-        {
-            for (auto& voice : trackVoices)
-            {
-                voice.delayLeft.resize(static_cast<size_t>(delayBufferSize));
-                voice.delayRight.resize(static_cast<size_t>(delayBufferSize));
-                voice.active = false;
-            }
-        }
-    }
-    else
-    {
-        for (auto& trackVoices : voices)
-            for (auto& voice : trackVoices)
-                voice.active = false;
-    }
+    for (auto& trackVoices : voices)
+        for (auto& voice : trackVoices)
+            voice.active = false;
 
     activeMidiNotes.fill(-1);
     voiceCursors.fill(0);
@@ -200,13 +172,9 @@ void FrankensteinAudioProcessor::setCell(int pattern, int channel, int line, Cel
     cell.note = cell.note < 0 ? -1 : juce::jlimit(0, 127, cell.note);
     cell.velocity = juce::jlimit(1, 127, cell.velocity);
     cell.slice = juce::jlimit(0, 31, cell.slice);
-    for (auto& slot : cell.effects)
-    {
-        slot.effect = juce::jlimit(noEffect, granularEffect, slot.effect);
-        slot.amount = juce::jlimit(0, 127, slot.amount);
-        for (auto& param : slot.params)
-            param = juce::jlimit(0, 127, param);
-    }
+    cell.command.command = juce::jlimit(0, numCommands - 1, cell.command.command);
+    cell.command.valueX = juce::jlimit(0, 255, cell.command.valueX);
+    cell.command.valueY = juce::jlimit(0, 255, cell.command.valueY);
 
     const juce::SpinLock::ScopedLockType lock(patternLock);
     patternBank[static_cast<size_t>(pattern)][static_cast<size_t>(channel)][static_cast<size_t>(line)] = cell;
@@ -499,52 +467,66 @@ double FrankensteinAudioProcessor::ppqForLine(int line)
     return static_cast<double>(line) / linesPerQuarter;
 }
 
-void FrankensteinAudioProcessor::setVoiceEffect(Voice& voice, int slot, int effect, int amount,
-                                               const std::array<int, effectParamCount - 1>& params)
+void FrankensteinAudioProcessor::applyCommand(Voice& voice, const CommandCell& command, int note)
 {
-    slot = juce::jlimit(0, effectSlots - 1, slot);
-    effect = juce::jlimit(noEffect, granularEffect, effect);
-    amount = juce::jlimit(0, 127, amount);
+    voice.retriggerRate = 0;
+    voice.retriggerRows = 0;
+    voice.arpX = 0;
+    voice.arpY = 0;
+    voice.arpPhase = 0;
+    voice.glideTarget = 0.0;
+    voice.glideSpeed = 0.0;
+    voice.vibratoSpeed = 0;
+    voice.vibratoDepth = 0;
+    voice.tremoloSpeed = 0;
+    voice.tremoloDepth = 0;
+    voice.stepGain = 1.0f;
+    voice.pan = 0.5f;
 
-    const auto previousEffect = voice.slotEffect[static_cast<size_t>(slot)];
-
-    if (previousEffect != effect)
+    switch (command.command)
     {
-        if (!voice.delayLeft.empty())
-            voice.delayLeft.assign(voice.delayLeft.size(), 0.0f);
-        if (!voice.delayRight.empty())
-            voice.delayRight.assign(voice.delayRight.size(), 0.0f);
-        voice.delayWrite = 0;
-        voice.tailSamples = 0;
+        case CmdRetrigger:
+            // Exy: y is how many rows the roll lasts, x how many repeats per
+            // row. A rate of 0 means no retrigger.
+            voice.retriggerRows = juce::jlimit(0, 15, command.valueY);
+            voice.retriggerRate = juce::jlimit(0, 15, command.valueX);
+            break;
+
+        case CmdArpeggio:
+            voice.arpX = juce::jlimit(0, 15, command.valueX);
+            voice.arpY = juce::jlimit(0, 15, command.valueY);
+            voice.basePlaybackRate = voice.playbackRate;
+            break;
+
+        case CmdGlide:
+            // Bxx: slide speed. The target is the next note played on this
+            // track, which the caller sets.
+            voice.glideSpeed = static_cast<double>(juce::jmax(1, command.valueX)) * 0.01;
+            break;
+
+        case CmdVibrato:
+            voice.vibratoSpeed = juce::jlimit(0, 15, command.valueX);
+            voice.vibratoDepth = juce::jlimit(0, 15, command.valueY);
+            break;
+
+        case CmdTremolo:
+            voice.tremoloSpeed = juce::jlimit(0, 15, command.valueX);
+            voice.tremoloDepth = juce::jlimit(0, 15, command.valueY);
+            break;
+
+        case CmdVolume:
+            voice.stepGain = static_cast<float>(juce::jlimit(0, 127, command.valueX * 8 + command.valueY)) / 127.0f;
+            break;
+
+        case CmdPan:
+            voice.pan = static_cast<float>(juce::jlimit(0, 255, command.valueX * 16 + command.valueY)) / 255.0f;
+            break;
+
+        default:
+            break;
     }
 
-    voice.slotEffect[static_cast<size_t>(slot)] = effect;
-    voice.slotAmount[static_cast<size_t>(slot)] = amount;
-    for (int i = 0; i < effectParamCount - 1; ++i)
-        voice.slotParams[static_cast<size_t>(slot)][static_cast<size_t>(i)] = juce::jlimit(0, 127, params[static_cast<size_t>(i)]);
-
-    auto delayLength = 2048;
-    for (int i = 0; i < effectSlots; ++i)
-    {
-        const auto slotEffect = voice.slotEffect[static_cast<size_t>(i)];
-        const auto slotAmount = voice.slotAmount[static_cast<size_t>(i)];
-        const auto slotParams = voice.slotParams[static_cast<size_t>(i)];
-
-        if (slotEffect == echoEffect)
-        {
-            const auto frames = static_cast<int>(scaleParam(slotParams[0], 256.0, 13930.0, true));
-            delayLength = juce::jmax(delayLength, juce::jlimit(512, delayBufferSize, juce::jmax(frames, 2500 + slotAmount * 90)));
-        }
-        else if (slotEffect == reverbEffect)
-        {
-            const auto frames = static_cast<int>(scaleParam(slotParams[0], 700.0, 14000.0, true)) + slotAmount * 10;
-            delayLength = juce::jmax(delayLength, juce::jlimit(512, delayBufferSize, frames));
-        }
-    }
-
-    voice.delayLength = juce::jlimit(512, delayBufferSize, delayLength);
-    voice.delayWrite %= voice.delayLength;
-
+    juce::ignoreUnused(note);
 }
 
 void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi)
@@ -626,29 +608,12 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         voice.playbackRate = juce::jlimit(0.03125, 16.0, sample->sampleRate / preparedSampleRate * semitoneRatio);
 
         voice.velocity = static_cast<float>(cell.velocity) / 127.0f;
-        voice.position = (cell.effects[0].effect == reverseEffect) != settings.reverse
-                       ? static_cast<double>(end - 1)
-                       : static_cast<double>(start);
+        voice.position = settings.reverse ? static_cast<double>(end - 1)
+                                          : static_cast<double>(start);
         voice.sourceFinished = false;
-        voice.grainAge = 0;
-        voice.tailSamples = 0;
-        voice.delayWrite = 0;
-        if (!voice.delayLeft.empty())
-            voice.delayLeft.assign(voice.delayLeft.size(), 0.0f);
-        if (!voice.delayRight.empty())
-            voice.delayRight.assign(voice.delayRight.size(), 0.0f);
-        voice.reverseRamp = 0.0;
-        for (int slot = 0; slot < effectSlots; ++slot)
-        {
-            voice.slotEffect[static_cast<size_t>(slot)] = noEffect;
-            voice.slotAmount[static_cast<size_t>(slot)] = 64;
-            voice.slotParams[static_cast<size_t>(slot)] = { { 64, 64, 64 } };
-        }
 
-        for (int slot = 0; slot < effectSlots; ++slot)
-            setVoiceEffect(voice, slot, cell.effects[static_cast<size_t>(slot)].effect,
-                           cell.effects[static_cast<size_t>(slot)].amount,
-                           cell.effects[static_cast<size_t>(slot)].params);
+        // The line's command belongs to this note and is applied here.
+        applyCommand(voice, cell.command, cell.note);
     }
 
     playingLine.store(line, std::memory_order_relaxed);
@@ -669,7 +634,8 @@ void FrankensteinAudioProcessor::stopVoices(juce::MidiBuffer& outputMidi)
     playingLine.store(-1, std::memory_order_relaxed);
 }
 
-void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, double hostSampleRate, float& left, float& right)
+void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, double hostSampleRate,
+                                             float& left, float& right)
 {
     if (!voice.active || voice.sample == nullptr)
         return;
@@ -678,62 +644,15 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
     auto inputLeft = 0.0f;
     auto inputRight = 0.0f;
 
-    auto reverse = false;
-    auto granular = false;
-    auto granularAmount = 64;
-    auto granularGrain = 64;
-    auto granularSpray = 64;
-    auto granularShimmer = 64;
-    auto reverseCrossfade = 64;
-
-    for (int slot = 0; slot < effectSlots; ++slot)
-    {
-        const auto slotEffect = voice.slotEffect[static_cast<size_t>(slot)];
-        const auto slotParams = voice.slotParams[static_cast<size_t>(slot)];
-
-        if (slotEffect == reverseEffect && !reverse)
-        {
-            reverse = true;
-            reverseCrossfade = slotParams[0];
-        }
-        else if (slotEffect == granularEffect && !granular)
-        {
-            granular = true;
-            granularAmount = voice.slotAmount[static_cast<size_t>(slot)];
-            granularGrain = slotParams[0];
-            granularSpray = slotParams[1];
-            granularShimmer = slotParams[2];
-        }
-    }
-
     if (!voice.sourceFinished && voice.position >= static_cast<double>(voice.startSample)
         && voice.position < static_cast<double>(voice.endSample) && hostSampleRate > 0.0)
     {
-        auto readPosition = voice.position;
-        auto grainWindow = 1.0f;
-        const auto sourceLength = voice.endSample - voice.startSample;
-
-        if (granular && sourceLength > 1)
-        {
-            const auto grainLength = juce::jmax(64, static_cast<int>(scaleParam(granularGrain, 0.02, 0.35) * hostSampleRate));
-            const auto grain = voice.grainAge / grainLength;
-            const auto grainOffset = voice.grainAge % grainLength;
-            const auto sprayRange = juce::jmax(1, static_cast<int>(scaleParam(granularSpray, 1.0, static_cast<double>(sourceLength))));
-            const auto hop = (grain * (sprayRange + granularAmount * 17)) % sourceLength;
-            const auto sourceOffset = (hop + juce::roundToInt(static_cast<float>(grainOffset) * static_cast<float>(voice.playbackRate))) % sourceLength;
-            readPosition = static_cast<double>(voice.startSample + sourceOffset);
-            const auto phase = static_cast<float>(grainOffset) / static_cast<float>(grainLength);
-            grainWindow = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * phase);
-
-            const auto shimmer = scaleParam(granularShimmer, 0.0, 0.45);
-            grainWindow *= static_cast<float>(1.0 - shimmer * 0.5 * (1.0 - std::cos(juce::MathConstants<float>::twoPi * phase * 0.5f)));
-            ++voice.grainAge;
-        }
-
-        const auto index = juce::jlimit(voice.startSample, voice.endSample - 1, static_cast<int>(readPosition));
+        const auto index = juce::jlimit(voice.startSample, voice.endSample - 1,
+                                        static_cast<int>(voice.position));
         const auto nextIndex = juce::jmin(index + 1, voice.endSample - 1);
-        const auto fraction = static_cast<float>(readPosition - static_cast<double>(index));
+        const auto fraction = static_cast<float>(voice.position - static_cast<double>(index));
 
+        // Trim fades, measured in frames from the trim points.
         auto fade = 1.0f;
         const auto framesFromStart = static_cast<float>(index - voice.settingsStart);
         const auto framesToEnd = static_cast<float>(voice.settingsEnd - index);
@@ -742,33 +661,72 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         if (voice.settingsFadeOut > 0.0f && framesToEnd < voice.settingsFadeOut)
             fade *= juce::jlimit(0.0f, 1.0f, framesToEnd / voice.settingsFadeOut);
 
-        if (reverse)
+        // Tremolo: volume modulation. Speed sets the rate, depth how far it
+        // swings. Applied as a multiplier around unity.
+        auto tremolo = 1.0f;
+        if (voice.tremoloSpeed > 0 && voice.tremoloDepth > 0)
         {
-            const auto crossfadeFrames = scaleParam(reverseCrossfade, 0.0, 2000.0);
-            if (crossfadeFrames > 1.0)
-            {
-                voice.reverseRamp = juce::jmin(crossfadeFrames, voice.reverseRamp + 1.0);
-                fade *= static_cast<float>(voice.reverseRamp / crossfadeFrames);
-            }
+            const auto rate = static_cast<double>(voice.tremoloSpeed) * 2.0;
+            const auto swing = static_cast<float>(voice.tremoloDepth) / 15.0f;
+            tremolo = 1.0f - swing * 0.5f
+                    + swing * 0.5f * static_cast<float>(std::sin(voice.modulationPhase * rate));
         }
 
-        const auto gain = voice.velocity * trackGain * grainWindow * voice.settingsGain * fade;
+        const auto gain = voice.velocity * trackGain * voice.settingsGain * fade * voice.stepGain * tremolo;
         inputLeft = juce::jmap(fraction, audio.getSample(0, index), audio.getSample(0, nextIndex)) * gain;
         inputRight = juce::jmap(fraction, audio.getSample(1, index), audio.getSample(1, nextIndex)) * gain;
 
-        // One advance per sample, then a single wrap or stop. O(1): earlier
-        // revisions stepped towards the slice edge in a loop here, which spun
-        // the audio thread and froze the host on transport start.
-        voice.position += reverse ? -voice.playbackRate : voice.playbackRate;
+        // Vibrato: pitch modulation, folded into the rate the read head moves
+        // at, so it bends the note rather than re-reading the sample.
+        auto advanceRate = voice.playbackRate;
+        if (voice.vibratoSpeed > 0 && voice.vibratoDepth > 0)
+        {
+            const auto rate = static_cast<double>(voice.vibratoSpeed) * 2.0;
+            const auto depth = static_cast<double>(voice.vibratoDepth) / 15.0 * 0.06;
+            advanceRate *= 1.0 + depth * std::sin(voice.modulationPhase * rate);
+        }
+
+        // Glide: slide towards the target rate over the row.
+        if (voice.glideSpeed > 0.0 && voice.glideTarget > 0.0)
+        {
+            if (voice.playbackRate < voice.glideTarget)
+                voice.playbackRate = juce::jmin(voice.glideTarget, voice.playbackRate + voice.glideSpeed);
+            else if (voice.playbackRate > voice.glideTarget)
+                voice.playbackRate = juce::jmax(voice.glideTarget, voice.playbackRate - voice.glideSpeed);
+            advanceRate = voice.playbackRate;
+        }
+
+        // Arpeggio: step the rate through two intervals on this line.
+        if (voice.arpX > 0 || voice.arpY > 0)
+        {
+            const auto phase = voice.arpPhase % 3;
+            const auto semitones = phase == 0 ? 0 : (phase == 1 ? voice.arpX : voice.arpY);
+            advanceRate = voice.basePlaybackRate * std::pow(2.0, static_cast<double>(semitones) / 12.0);
+            ++voice.arpPhase;
+        }
+
+        voice.modulationPhase += 1.0 / juce::jmax(1.0, hostSampleRate);
+
+        voice.position += advanceRate;
 
         if (voice.position < static_cast<double>(voice.startSample)
             || voice.position >= static_cast<double>(voice.endSample))
         {
-            if (voice.settingsLoop)
-                voice.position = reverse ? static_cast<double>(voice.endSample - 1)
-                                         : static_cast<double>(voice.startSample);
+            // Retrigger: restart the note from where it began, for as many
+            // repeats as the command asked for, then stop repeating.
+            if (voice.retriggerRate > 0 && voice.retriggerCount > 0)
+            {
+                --voice.retriggerCount;
+                voice.position = static_cast<double>(voice.retriggerStartFrame);
+            }
+            else if (voice.settingsLoop)
+            {
+                voice.position = static_cast<double>(voice.startSample);
+            }
             else
+            {
                 voice.sourceFinished = true;
+            }
         }
     }
     else
@@ -776,106 +734,20 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         voice.sourceFinished = true;
     }
 
-    auto outputLeft = inputLeft;
-    auto outputRight = inputRight;
-
-    for (int slotIndex = 0; slotIndex < effectSlots; ++slotIndex)
+    // Panning: constant-power spread across the two outputs.
+    if (voice.pan != 0.5f)
     {
-        const auto index = static_cast<size_t>(slotIndex);
-        const auto effect = voice.slotEffect[index];
-        const auto amount = voice.slotAmount[index];
-        const auto params = voice.slotParams[index];
-
-        if (effect != echoEffect && effect != reverbEffect)
-            continue;
-
-        if (voice.delayLeft.empty() || voice.delayRight.empty())
-            continue;
-
-        const auto halfWrite = (voice.delayWrite + (slotIndex == 0 ? 0 : voice.delayLength / 2)) % voice.delayLength;
-
-        const auto readOffset = effect == echoEffect
-            ? static_cast<int>(scaleParam(params[0], 256.0, static_cast<double>(voice.delayLength) - 1.0, true))
-            : static_cast<int>(scaleParam(params[0], 512.0, static_cast<double>(voice.delayLength) - 1.0, true));
-
-        const auto readIndex = (halfWrite - juce::jlimit(1, voice.delayLength - 1, readOffset) + voice.delayLength) % voice.delayLength;
-
-        const auto echo = effect == echoEffect;
-        const auto feedbackParam = params[1];
-        const auto spread = scaleParam(params[2], 0.0, 0.8);
-
-        auto delayedLeft = voice.delayLeft[static_cast<size_t>(readIndex)];
-        auto delayedRight = voice.delayRight[static_cast<size_t>(readIndex)];
-
-        if (!echo)
-        {
-            const auto damping = scaleParam(feedbackParam, 0.05, 0.85);
-            delayedLeft = static_cast<float>(delayedLeft * (1.0f - damping * 0.5f)
-                                             + voice.delayLeft[static_cast<size_t>((readIndex + 1) % voice.delayLength)] * damping * 0.5f);
-            delayedRight = static_cast<float>(delayedRight * (1.0f - damping * 0.5f)
-                                              + voice.delayRight[static_cast<size_t>((readIndex + 1) % voice.delayLength)] * damping * 0.5f);
-        }
-
-        const auto feedback = echo
-            ? 0.10f + static_cast<float>(feedbackParam) / 127.0f * 0.72f
-            : 0.20f + static_cast<float>(amount) / 127.0f * 0.60f;
-        const auto wet = echo
-            ? 0.15f + static_cast<float>(amount) / 127.0f * 0.55f
-            : 0.18f + static_cast<float>(amount) / 127.0f * 0.60f;
-
-        const auto wetLeft = static_cast<float>(delayedLeft * (1.0f - spread) + delayedRight * spread);
-        const auto wetRight = static_cast<float>(delayedRight * (1.0f - spread) + delayedLeft * spread);
-
-        voice.delayLeft[static_cast<size_t>(halfWrite)] = outputLeft + wetLeft * feedback;
-        voice.delayRight[static_cast<size_t>(halfWrite)] = outputRight + wetRight * feedback;
-        outputLeft = outputLeft * (1.0f - wet) + wetLeft * wet;
-        outputRight = outputRight * (1.0f - wet) + wetRight * wet;
-
-        if (voice.sourceFinished)
-            ++voice.tailSamples;
+        const auto angle = voice.pan * juce::MathConstants<float>::halfPi;
+        inputLeft *= std::cos(angle);
+        inputRight *= std::sin(angle);
     }
 
-    voice.delayWrite = (voice.delayWrite + 1) % voice.delayLength;
-
-    for (int slotIndex = 0; slotIndex < effectSlots; ++slotIndex)
-    {
-        const auto index = static_cast<size_t>(slotIndex);
-        if (voice.slotEffect[index] != distortionEffect)
-            continue;
-
-        const auto params = voice.slotParams[index];
-        const auto drive = scaleParam(params[0], 1.0, 24.0) * (0.5 + static_cast<float>(voice.slotAmount[index]) / 127.0f);
-        const auto tone = scaleParam(params[1], 0.05, 1.0);
-        const auto level = scaleParam(params[2], 0.0, 1.4);
-
-        auto shapedLeft = std::tanh(outputLeft * static_cast<float>(drive));
-        auto shapedRight = std::tanh(outputRight * static_cast<float>(drive));
-
-        shapedLeft = static_cast<float>(shapedLeft * tone + outputLeft * (1.0f - tone));
-        shapedRight = static_cast<float>(shapedRight * tone + outputRight * (1.0f - tone));
-
-        outputLeft = shapedLeft * static_cast<float>(level);
-        outputRight = shapedRight * static_cast<float>(level);
-    }
-
-    const auto usesDelay = voice.slotEffect[0] == echoEffect || voice.slotEffect[0] == reverbEffect
-                        || voice.slotEffect[1] == echoEffect || voice.slotEffect[1] == reverbEffect;
-
-    if (voice.sourceFinished && voice.settingsLoop)
-    {
-        // A looping slice never ends, so nothing to do here.
-    }
-    else if (voice.sourceFinished && !usesDelay)
-    {
+    voice.sourceFinished = voice.sourceFinished;
+    if (voice.sourceFinished && !voice.settingsLoop && voice.retriggerCount <= 0)
         voice.active = false;
-    }
-    else if (voice.sourceFinished && voice.tailSamples > voice.delayLength * 7)
-    {
-        voice.active = false;
-    }
 
-    left += outputLeft;
-    right += outputRight;
+    left += inputLeft;
+    right += inputRight;
 }
 
 void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -1006,19 +878,14 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
                                                   [static_cast<size_t>(track)]
                                                   [static_cast<size_t>(line)];
 
-                    const auto hasEffect = cell.effects[0].effect != noEffect
-                                        || cell.effects[1].effect != noEffect;
-                    if (cell.note < 0 && !hasEffect)
+                    if (cell.note < 0 && cell.command.command == CmdNone)
                         continue;
 
                     encoded << pattern << ':' << track << ':' << line
-                            << ':' << cell.note << ':' << cell.velocity << ':' << cell.slice;
-                    for (const auto& slot : cell.effects)
-                    {
-                        encoded << ':' << slot.effect << ':' << slot.amount;
-                        for (const auto& param : slot.params)
-                            encoded << ':' << param;
-                    }
+                            << ':' << cell.note << ':' << cell.velocity << ':' << cell.slice
+                            << ':' << cell.command.command
+                            << ':' << cell.command.valueX
+                            << ':' << cell.command.valueY;
                     encoded << ',';
                     ++written;
                 }
@@ -1111,22 +978,11 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                     cell.velocity = juce::jlimit(1, 127, fields[4].getIntValue());
                     cell.slice = juce::jlimit(0, 31, fields[5].getIntValue());
 
-                    for (int slot = 0; slot < effectSlots; ++slot)
+                    if (fields.size() >= 9)
                     {
-                        const auto base = 6 + slot * effectParamCount;
-                        if (fields.size() > base + 1)
-                        {
-                            cell.effects[static_cast<size_t>(slot)].effect =
-                                juce::jlimit(noEffect, granularEffect, fields[base].getIntValue());
-                            cell.effects[static_cast<size_t>(slot)].amount =
-                                juce::jlimit(0, 127, fields[base + 1].getIntValue());
-                        }
-                        for (int prm = 0; prm < effectParamCount - 1; ++prm)
-                        {
-                            if (fields.size() > base + 2 + prm)
-                                cell.effects[static_cast<size_t>(slot)].params[static_cast<size_t>(prm)] =
-                                    juce::jlimit(0, 127, fields[base + 2 + prm].getIntValue());
-                        }
+                        cell.command.command = juce::jlimit(0, numCommands - 1, fields[6].getIntValue());
+                        cell.command.valueX = juce::jlimit(0, 255, fields[7].getIntValue());
+                        cell.command.valueY = juce::jlimit(0, 255, fields[8].getIntValue());
                     }
                 }
             }

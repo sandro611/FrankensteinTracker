@@ -7,8 +7,8 @@
 #include <vector>
 
 // FrankensteinTracker - eight sample tracks, sixteen patterns, vertical
-// tracker layout. Two effect slots per line, each with an amount and three
-// shape controls that change meaning with the chosen effect.
+// tracker layout. One command column per line: a command letter plus two hex
+// digits, the classic tracker shape.
 class FrankensteinAudioProcessor final : public juce::AudioProcessor
 {
 public:
@@ -16,25 +16,32 @@ public:
     static constexpr int lineCount = 128;
     static constexpr int patternCount = 16;
     static constexpr int voicesPerTrack = 4;
-    static constexpr int effectSlots = 2;
     static constexpr int maxSlices = 32;
 
-    // An effect slot exposes an amount plus three shape parameters.
-    static constexpr int effectParamCount = 4;
-
-    static constexpr int noEffect = 0;
-    static constexpr int reverseEffect = 1;
-    static constexpr int echoEffect = 2;
-    static constexpr int reverbEffect = 3;
-    static constexpr int distortionEffect = 4;
-    static constexpr int granularEffect = 5;
-    static constexpr int effectCount = 6;
-
-    struct EffectSlot
+    // Tracker commands, one column per line. Each is a letter plus two hex
+    // digits, the classic tracker shape: the command says what happens, and
+    // the two values are its arguments.
+    enum Command
     {
-        int effect = noEffect;
-        int amount = 64;
-        std::array<int, effectParamCount - 1> params { 64, 64, 64 };
+        CmdNone = 0,
+        CmdArpeggio,    // 0xy  cycle two intervals, x then y, on this step
+        CmdGlide,       // Bxx  slide pitch towards the next note
+        CmdVolume,      // Cxx  set this step's level
+        CmdRetrigger,   // Exy  repeat the note: x times per row, y rows
+        CmdVibrato,     // 4xy  pitch modulation, speed x depth y
+        CmdTremolo,     // 7xy  volume modulation, speed x depth y
+        CmdOffset,      // 9xx  start playback this far into the slice
+        CmdPan,         // Pxx  stereo position
+        CmdJump,        // Jxx  jump to order position xx
+        CmdBreak,       // Fxx  break to the next pattern after row xx
+        numCommands
+    };
+
+    struct CommandCell
+    {
+        int command = CmdNone;
+        int valueX = 0;   // first hex digit pair
+        int valueY = 0;   // second hex digit pair
     };
 
     struct Cell
@@ -42,7 +49,7 @@ public:
         int note = -1;
         int velocity = 100;
         int slice = 0;
-        std::array<EffectSlot, effectSlots> effects {};
+        CommandCell command {};
     };
 
     struct SampleSettings
@@ -133,12 +140,10 @@ public:
     void reverseSample(int channel);
     void clearTrim(int channel);
 
-    static juce::String effectParameterName(int effect, int paramIndex);
+    static juce::String commandName(int command);
 
 private:
     struct Sample;
-
-    static constexpr int delayBufferSize = 16384;
 
     struct Voice
     {
@@ -157,25 +162,33 @@ private:
         float settingsFadeOut = 0.0f;
         bool settingsLoop = true;
 
-        std::array<int, effectSlots> slotEffect { { noEffect, noEffect } };
-        std::array<int, effectSlots> slotAmount { { 64, 64 } };
-        std::array<std::array<int, effectParamCount - 1>, effectSlots> slotParams {};
-
-        int delayWrite = 0;
-        int delayLength = 2048;
-        int grainAge = 0;
-        int tailSamples = 0;
         bool sourceFinished = false;
 
-        double stretchRate = 1.0;
-        double reverseRamp = 0.0;
+        // ---- tracker command state, per voice ----
+        // Retrigger: repeat the note this many rows, this many times per row.
+        int retriggerRate = 0;
+        int retriggerRows = 0;
+        int retriggerCount = 0;
+        int retriggerStartFrame = 0;
 
-        // Heap-allocated, not embedded: an inline std::array this size would
-        // put several megabytes of zeroed memory inside the constructor, which
-        // the host runs on its message thread when the plugin is inserted.
-        // These are sized in prepareToPlay instead.
-        std::vector<float> delayLeft;
-        std::vector<float> delayRight;
+        // Arpeggio: two intervals cycled on this step.
+        int arpX = 0;
+        int arpY = 0;
+        int arpPhase = 0;
+        double basePlaybackRate = 1.0;
+
+        // Glide: slide towards this rate over the row.
+        double glideTarget = 0.0;
+        double glideSpeed = 0.0;
+
+        // Vibrato and tremolo: speed and depth.
+        int vibratoSpeed = 0, vibratoDepth = 0;
+        int tremoloSpeed = 0, tremoloDepth = 0;
+        double modulationPhase = 0.0;
+
+        // Per-step output shaping.
+        float stepGain = 1.0f;
+        float pan = 0.5f;
     };
 
     using Track = std::array<Cell, lineCount>;
@@ -186,7 +199,7 @@ private:
     void initialiseEmptyPatterns();
     void beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi);
     void stopVoices(juce::MidiBuffer& outputMidi);
-    void setVoiceEffect(Voice& voice, int slot, int effect, int amount, const std::array<int, effectParamCount - 1>& params);
+    void applyCommand(Voice& voice, const CommandCell& command, int note);
     void renderVoice(Voice& voice, float trackGain, double hostSampleRate, float& left, float& right);
 
     static int lineForPpq(double ppq);
@@ -195,7 +208,6 @@ private:
     static void buildEqualSlicePoints(SampleSettings& settings, int sliceCount);
     static int sliceCountFromPoints(const SampleSettings& settings);
 
-    static double scaleParam(int value, double minimum, double maximum, bool logarithmic = false);
 
     mutable juce::SpinLock patternLock;
     PatternBank patternBank {};
