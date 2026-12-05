@@ -957,7 +957,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     loopButton.setTooltip("When off, a slice plays once and stops instead of sustaining");
     addAndMakeVisible(loopButton);
 
-    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton })
+    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton, &libraryFolderButton, &libraryRefreshButton, &saveChopsButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
         button->setColour(juce::TextButton::textColourOffId, textColour);
@@ -966,6 +966,18 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     chopButton.setTooltip("Redistribute the slice markers evenly across the trimmed region");
     updateCommandButton.setTooltip("Overwrite the highlighted line with the chosen command and its values");
     writeCommandButton.setTooltip("Add the chosen command to the highlighted line, or clear it if it is already there");
+    libraryFolderButton.setTooltip("Choose the folder the sample library reads from");
+    libraryRefreshButton.setTooltip("Rescan the library folder");
+    saveChopsButton.setTooltip("Write the sample and one file per slice into the library folder");
+
+    // The library panel: a folder button, a rescan, and the file list. It sits
+    // beside the waveform, which is why the waveform is a fixed width below.
+    setupLabel(libraryLabel, "SAMPLE LIBRARY");
+    libraryList.setColour(juce::ListBox::backgroundColourId, panel);
+    libraryList.setColour(juce::ListBox::outlineColourId, lineColour);
+    libraryList.setOutlineThickness(1);
+    libraryList.setRowHeight(16);
+    addAndMakeVisible(libraryList);
 
     // Pattern copy: choose a source and a target, then copy the whole pattern.
     setupLabel(copyLabel, "COPY PATTERN");
@@ -1197,6 +1209,18 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     grid.onCellSelected = [this](int line, int track) { refreshCellSelection(line, track); };
 
     loadSampleButton.onClick = [this] { chooseSampleFile(); };
+    libraryFolderButton.onClick = [this] { chooseLibraryFolder(); };
+    libraryRefreshButton.onClick = [this] { refreshLibraryList(); };
+    saveChopsButton.onClick = [this] { exportChops(); };
+
+    libraryModel = std::make_unique<LibraryListModel>(processor);
+    libraryModel->onEntryDoubleClicked = [this](const juce::String& name)
+    {
+        loadLibraryEntryNamed(name);
+    };
+    libraryList.setModel(libraryModel.get());
+    refreshLibraryList();
+
     chopButton.onClick = [this]
     {
         const auto track = selectedTrackBox.getSelectedId() - 1;
@@ -1329,10 +1353,120 @@ void FrankensteinAudioProcessorEditor::refreshSampleControls()
                            static_cast<juce::Component*>(&loopButton) })
         control->setEnabled(hasSample);
 
+    saveChopsButton.setEnabled(hasSample);
+
     waveform.setTrack(track);
     waveform.repaint();
     grid.repaint();
     refreshSampleEditLabels();
+}
+
+// ---- sample library panel -------------------------------------------------
+
+LibraryListModel::LibraryListModel(FrankensteinAudioProcessor& processorToUse)
+    : processor(processorToUse)
+{
+}
+
+int LibraryListModel::getNumRows()
+{
+    return processor.getLibraryEntries().size();
+}
+
+void LibraryListModel::paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected)
+{
+    if (row < 0 || row >= getNumRows())
+        return;
+
+    if (selected)
+    {
+        g.setColour(accent.withAlpha(0.18f));
+        g.fillRect(0, 0, width, height);
+    }
+
+    g.setColour(textColour);
+    g.setFont(juce::Font(juce::FontOptions(11.0f)));
+    g.drawText(processor.getLibraryEntries()[row], 6, 0, width - 12, height,
+               juce::Justification::centredLeft, true);
+}
+
+void LibraryListModel::listBoxItemDoubleClicked(int row, const juce::MouseEvent&)
+{
+    if (row < 0 || row >= getNumRows())
+        return;
+    if (onEntryDoubleClicked)
+        onEntryDoubleClicked(processor.getLibraryEntries()[row]);
+}
+
+void FrankensteinAudioProcessorEditor::refreshLibraryList()
+{
+    const auto folder = processor.getLibraryFolder();
+    libraryFolderButton.setButtonText(folder.isDirectory() ? folder.getFileName()
+                                                           : "LIB FOLDER");
+
+    const auto entries = processor.getLibraryEntries();
+    libraryLabel.setText(entries.isEmpty()
+                             ? "SAMPLE LIBRARY"
+                             : "SAMPLE LIBRARY  -  " + juce::String(entries.size())
+                                   + (entries.size() == 1 ? " file" : " files"),
+                         juce::dontSendNotification);
+    libraryList.updateContent();
+    libraryList.repaint();
+}
+
+void FrankensteinAudioProcessorEditor::chooseLibraryFolder()
+{
+    libraryChooser = std::make_unique<juce::FileChooser>("Choose the sample library folder",
+                                                         processor.getLibraryFolder(),
+                                                         juce::String(), true);
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    libraryChooser->launchAsync(juce::FileBrowserComponent::openMode
+                                    | juce::FileBrowserComponent::canSelectDirectories,
+                                [safeThis](const juce::FileChooser& chooser)
+    {
+        if (safeThis == nullptr)
+            return;
+
+        const auto folder = chooser.getResult();
+        if (!folder.isDirectory())
+            return;
+
+        safeThis->processor.setLibraryFolder(folder, true);
+        safeThis->refreshLibraryList();
+    });
+}
+
+void FrankensteinAudioProcessorEditor::loadLibraryEntryNamed(const juce::String& name)
+{
+    const auto track = selectedTrackBox.getSelectedId() - 1;
+    juce::String error;
+    if (!processor.loadLibraryEntry(track, name, error))
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                               "Sample could not be loaded", error);
+        return;
+    }
+    refreshSampleControls();
+}
+
+void FrankensteinAudioProcessorEditor::exportChops()
+{
+    const auto track = selectedTrackBox.getSelectedId() - 1;
+    juce::String error;
+    const auto result = processor.exportCurrentSample(track, error);
+    if (result.isEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                               "Chops were not saved", error);
+        return;
+    }
+
+    const auto folder = result.upToFirstOccurrenceOf("|", false, false);
+    const auto count = result.fromFirstOccurrenceOf("|", false, false);
+    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                                           "Chops saved",
+                                           count + " chop files written to\n" + folder);
+    refreshLibraryList();
 }
 
 void FrankensteinAudioProcessorEditor::chooseSampleFile()
@@ -1491,7 +1625,15 @@ void FrankensteinAudioProcessorEditor::resized()
     sliceLabel.setBounds(482, 122, 100, 12);
     sliceBox.setBounds(482, 138, 92, 28);
     chopButton.setBounds(582, 138, 124, 28);
-    waveform.setBounds(716, 126, juce::jmax(140, getWidth() - 738), 42);
+
+    // The library panel shares the sample row with the waveform, so the
+    // waveform takes a fixed span and the list sits to its right.
+    waveform.setBounds(716, 126, 300, 42);
+    libraryLabel.setBounds(1030, 124, 150, 12);
+    libraryFolderButton.setBounds(1030, 138, 92, 26);
+    libraryRefreshButton.setBounds(1126, 138, 62, 26);
+    saveChopsButton.setBounds(1192, 138, 74, 26);
+    libraryList.setBounds(1030, 166, juce::jmax(120, getWidth() - 1044), 116);
 
     const auto viewportX = 20;
     const auto viewportWidth = getWidth() - 40;
