@@ -300,7 +300,16 @@ FrankensteinAudioProcessor::SampleView FrankensteinAudioProcessor::getSampleView
     view.sampleRate = sample->sampleRate;
     view.sliceCount = getSliceCount(channel);
     view.settings = getSampleSettings(channel);
+    view.playingSlice = getPlayingSlice(channel);
+    view.playingPosition = playingPositions[static_cast<size_t>(channel)].load(std::memory_order_relaxed);
     return view;
+}
+
+int FrankensteinAudioProcessor::getPlayingSlice(int channel) const
+{
+    if (channel < 0 || channel >= channelCount)
+        return -1;
+    return playingSlices[static_cast<size_t>(channel)].load(std::memory_order_relaxed);
 }
 
 juce::String FrankensteinAudioProcessor::getSamplePath(int channel) const
@@ -608,6 +617,7 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         voice.sample = sample;
         voice.startSample = start;
         voice.endSample = end;
+
         voice.settingsStart = regionStart;
         voice.settingsEnd = regionEnd;
         voice.settingsGain = settings.gain;
@@ -1180,8 +1190,23 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             }
             if (path.isNotEmpty())
             {
+                // The readers must be registered before any file is opened.
+                // Restoring state can happen before prepareToPlay, and without
+                // this the sample reads as an unopenable file and is dropped
+                // silently.
+                if (!formatsRegistered)
+                {
+                    formatManager.registerBasicFormats();
+                    formatsRegistered = true;
+                }
+
                 juce::String error;
-                loadSample(channel, juce::File(path), error);
+                if (!loadSample(channel, juce::File(path), error))
+                {
+                    // Keep the path so the sample comes back if the file
+                    // reappears, and say so rather than failing quietly.
+                    DBG("FrankensteinTracker: could not reload sample " << path << " - " << error);
+                }
             }
 
             setSampleSettings(channel, savedSettings[index]);

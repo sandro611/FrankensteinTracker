@@ -70,6 +70,12 @@ public:
         double sampleRate = 0.0;
         int sliceCount = 0;
         SampleSettings settings;
+
+        // Playback readout for the waveform highlight: which slice this track
+        // is sounding right now, and how far through the slice the read head
+        // has travelled. -1 means nothing is playing on this track.
+        int playingSlice = -1;
+        float playingPosition = 0.0f;
     };
 
     FrankensteinAudioProcessor();
@@ -108,6 +114,10 @@ public:
 
     bool loadSample(int channel, const juce::File& file, juce::String& errorMessage);
     SampleView getSampleView(int channel) const;
+
+    // The slice a track is currently sounding, or -1 when silent. Read by the
+    // waveform view from its repaint timer.
+    int getPlayingSlice(int channel) const;
     juce::String getSamplePath(int channel) const;
 
     void setSliceCount(int channel, int count);
@@ -193,6 +203,11 @@ private:
     std::array<int, channelCount> voiceCursors {};
     std::array<int, channelCount> activeMidiNotes {};
     std::atomic<int> playingLine { -1 };
+
+    // Which slice each track is sounding, and how far through it. Written by
+    // the audio thread, read by the editor.
+    std::array<std::atomic<int>, channelCount> playingSlices {};
+    std::array<std::atomic<float>, channelCount> playingPositions {};
 
     bool formatsRegistered = false;
     double preparedSampleRate = 44100.0;
