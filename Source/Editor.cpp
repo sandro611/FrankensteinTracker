@@ -133,8 +133,26 @@ void TrackerGrid::applyCommandToSelectedLine()
 
     auto cell = processor.getCell(processor.getCurrentPattern(), selectedTrack, selectedLine);
 
-    // Pressing again on a line that already carries this command clears it, so
-    // the same control toggles the command on and off.
+    // Update overwrites whatever the line holds: the values being edited are
+    // what the line should now carry, whether or not a command was there
+    // before. An empty selection clears the line.
+    cell.command = inputCommand;
+
+    processor.setCell(processor.getCurrentPattern(), selectedTrack, selectedLine, cell);
+    repaint();
+    if (onCellSelected)
+        onCellSelected(selectedLine, selectedTrack);
+}
+
+void TrackerGrid::toggleCommandOnSelectedLine()
+{
+    if (selectedLine < 0 || selectedTrack < 0)
+        return;
+
+    auto cell = processor.getCell(processor.getCurrentPattern(), selectedTrack, selectedLine);
+
+    // Write toggles: pressing it on a line that already carries the chosen
+    // command clears it, so the same control adds and removes.
     if (cell.command.command == inputCommand.command
         && inputCommand.command != FrankensteinAudioProcessor::CmdNone)
     {
@@ -149,6 +167,33 @@ void TrackerGrid::applyCommandToSelectedLine()
     repaint();
     if (onCellSelected)
         onCellSelected(selectedLine, selectedTrack);
+}
+
+void TrackerGrid::copyPatternToPattern(int fromPattern, int toPattern)
+{
+    if (fromPattern == toPattern)
+        return;
+    if (fromPattern < 0 || fromPattern >= FrankensteinAudioProcessor::patternCount)
+        return;
+    if (toPattern < 0 || toPattern >= FrankensteinAudioProcessor::patternCount)
+        return;
+
+    const auto length = processor.getPatternLength();
+
+    // Every track and line is copied, clearing lines the source leaves empty so
+    // the target becomes an exact copy rather than a merge.
+    for (int track = 0; track < FrankensteinAudioProcessor::channelCount; ++track)
+    {
+        for (int line = 0; line < length; ++line)
+        {
+            const auto cell = processor.getCell(fromPattern, track, line);
+            processor.setCell(toPattern, track, line, cell);
+        }
+        for (int line = length; line < FrankensteinAudioProcessor::lineCount; ++line)
+            processor.setCell(toPattern, track, line, {});
+    }
+
+    repaint();
 }
 
 void TrackerGrid::setSelectedTrack(int track)
@@ -912,14 +957,36 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     loopButton.setTooltip("When off, a slice plays once and stops instead of sustaining");
     addAndMakeVisible(loopButton);
 
-    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton })
+    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
         button->setColour(juce::TextButton::textColourOffId, textColour);
         addAndMakeVisible(*button);
     }
     chopButton.setTooltip("Redistribute the slice markers evenly across the trimmed region");
-    writeCommandButton.setTooltip("Write the chosen command and its two values to the highlighted line");
+    updateCommandButton.setTooltip("Overwrite the highlighted line with the chosen command and its values");
+    writeCommandButton.setTooltip("Add the chosen command to the highlighted line, or clear it if it is already there");
+
+    // Pattern copy: choose a source and a target, then copy the whole pattern.
+    setupLabel(copyLabel, "COPY PATTERN");
+    for (int pattern = 0; pattern < FrankensteinAudioProcessor::patternCount; ++pattern)
+    {
+        copyFromBox.addItem(juce::String(pattern + 1).paddedLeft('0', 2), pattern + 1);
+        copyToBox.addItem(juce::String(pattern + 1).paddedLeft('0', 2), pattern + 1);
+    }
+    styleCombo(copyFromBox);
+    styleCombo(copyToBox);
+    copyFromBox.setSelectedId(1, juce::dontSendNotification);
+    copyToBox.setSelectedId(2, juce::dontSendNotification);
+    copyFromBox.setTooltip("Pattern to copy from");
+    copyToBox.setTooltip("Pattern to copy into - replaced entirely");
+    addAndMakeVisible(copyFromBox);
+    addAndMakeVisible(copyToBox);
+
+    copyPatternButton.setColour(juce::TextButton::buttonColourId, panelRaised);
+    copyPatternButton.setColour(juce::TextButton::textColourOffId, textColour);
+    copyPatternButton.setTooltip("Replace the target pattern with a copy of the source");
+    addAndMakeVisible(copyPatternButton);
 
     trackerViewport.setViewedComponent(&grid, false);
     trackerViewport.setScrollBarsShown(true, false);
@@ -1138,7 +1205,15 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         grid.repaint();
         refreshSampleEditLabels();
     };
-    writeCommandButton.onClick = [this] { grid.applyCommandToSelectedLine(); };
+    updateCommandButton.onClick = [this] { grid.applyCommandToSelectedLine(); };
+    writeCommandButton.onClick = [this] { grid.toggleCommandOnSelectedLine(); };
+    copyPatternButton.onClick = [this]
+    {
+        grid.copyPatternToPattern(copyFromBox.getSelectedId() - 1, copyToBox.getSelectedId() - 1);
+        patternBox.setSelectedId(copyToBox.getSelectedId(), juce::sendNotification);
+        refreshClipButtons();
+        refreshCellSelection(grid.getSelectedLine(), grid.getSelectedTrack());
+    };
     clearButton.onClick = [this]
     {
         processor.clearCurrentPattern();
@@ -1155,7 +1230,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 void FrankensteinAudioProcessorEditor::commitCommand()
 {
     // The panel is the source of truth while editing; the grid holds what gets
-    // written when Write Command is pressed.
+    // written when Update Command is pressed.
     grid.setCommandInput(static_cast<FrankensteinAudioProcessor::Command>(commandBox.getSelectedId() - 1),
                          static_cast<int>(commandValueX.getValue()),
                          static_cast<int>(commandValueY.getValue()));
@@ -1448,8 +1523,15 @@ void FrankensteinAudioProcessorEditor::resized()
     commandValueYLabel.setBounds(left + 304, 290, 110, 14);
     commandValueY.setBounds(left + 304, 307, 130, 24);
     selectedCellLabel.setBounds(left + 448, 304, 200, 24);
+    updateCommandButton.setBounds(getWidth() - 216, 268, 172, 26);
     writeCommandButton.setBounds(getWidth() - 216, 302, 172, 26);
-    hotkeyLabel.setBounds(left, 344, juce::jmax(240, getWidth() - 66), 14);
+    hotkeyLabel.setBounds(left, 340, juce::jmax(240, getWidth() - 66), 14);
+
+    // Copy row, under the command row so the two do not crowd each other.
+    copyLabel.setBounds(left, 362, 110, 14);
+    copyFromBox.setBounds(left + 116, 358, 70, 24);
+    copyToBox.setBounds(left + 194, 358, 70, 24);
+    copyPatternButton.setBounds(left + 272, 357, 132, 26);
 
     editSectionLabel.setBounds(26, 398, getWidth() - 56, 13);
 
