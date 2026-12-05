@@ -294,69 +294,6 @@ int FrankensteinAudioProcessor::getPlayingSlice(int channel) const
     return playingSlices[static_cast<size_t>(channel)].load(std::memory_order_relaxed);
 }
 
-juce::String FrankensteinAudioProcessor::encodeSampleAsBase64(int channel) const
-{
-    auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
-    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
-        return {};
-
-    // MemoryOutputStream is a juce::OutputStream, which is what the writer
-    // needs. A MemoryBlock is not one, so the bytes are lifted out afterwards.
-    juce::MemoryOutputStream compressed;
-
-    // FLAC is lossless, so the sample that comes back is bit-for-bit what went
-    // in. It is also already compiled into the plugin, so nothing new is needed.
-    {
-        juce::FlacAudioFormat flac;
-        std::unique_ptr<juce::AudioFormatWriter> writer(flac.createWriterFor(
-            &compressed, sample->sampleRate,
-            static_cast<unsigned int>(sample->audio.getNumChannels()), 16, {}, 0));
-
-        if (writer != nullptr)
-            writer->writeFromAudioSampleBuffer(sample->audio, 0, sample->audio.getNumSamples());
-    }
-
-    if (compressed.getDataSize() == 0)
-        return {};
-
-    juce::MemoryBlock block(compressed.getData(), compressed.getDataSize());
-    return block.toBase64Encoding();
-}
-
-bool FrankensteinAudioProcessor::decodeSampleFromBase64(int channel, const juce::String& encoded)
-{
-    if (channel < 0 || channel >= channelCount || encoded.isEmpty())
-        return false;
-
-    juce::MemoryBlock compressed;
-    if (!compressed.fromBase64Encoding(encoded))
-        return false;
-
-    juce::FlacAudioFormat flac;
-    std::unique_ptr<juce::AudioFormatReader> reader(
-        flac.createReaderFor(new juce::MemoryInputStream(compressed.getData(), compressed.getSize(), false), true));
-
-    if (reader == nullptr || reader->lengthInSamples <= 0)
-        return false;
-
-    const auto numSamples = static_cast<int>(reader->lengthInSamples);
-    auto sample = std::make_unique<Sample>();
-    sample->audio.setSize(2, numSamples, false, false, true);
-    sample->sampleRate = reader->sampleRate;
-    sample->name = "embedded sample";
-    reader->read(&sample->audio, 0, numSamples, 0, true, true);
-    if (reader->numChannels < 2)
-        sample->audio.copyFrom(1, 0, sample->audio, 0, 0, numSamples);
-
-    auto* samplePointer = sample.get();
-    {
-        const juce::SpinLock::ScopedLockType lock(sampleLock);
-        sampleStorage.push_back(std::move(sample));
-        currentSamples[static_cast<size_t>(channel)].store(samplePointer, std::memory_order_release);
-    }
-    return true;
-}
-
 juce::String FrankensteinAudioProcessor::getSamplePath(int channel) const
 {
     if (channel < 0 || channel >= channelCount)
@@ -1113,11 +1050,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
             slicePoints << juce::String(settings.slicePoints[static_cast<size_t>(i)], 6) << ',';
         track.setProperty("slicePoints", slicePoints, nullptr);
 
-        // The audio itself is written into the project as compressed data, so
-        // the sample comes back even if the original file moves or is deleted.
-        // The path is still stored, but only as a label now.
-        track.setProperty("audio", encodeSampleAsBase64(channel), nullptr);
-
         tracker.addChild(track, -1, nullptr);
     }
 
@@ -1134,7 +1066,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 
         int trackChildren = 0;
         int tracksWithPath = 0;
-        int tracksWithAudio = 0;
         for (int child = 0; child < tracker.getNumChildren(); ++child)
         {
             const auto t = tracker.getChild(child);
@@ -1143,12 +1074,10 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
             ++trackChildren;
             if (t.getProperty("path").toString().isNotEmpty())
                 ++tracksWithPath;
-            if (t.getProperty("audio").toString().isNotEmpty())
-                ++tracksWithAudio;
         }
 
         const auto xmlBytes = state.toXmlString().length();
-        juce::MessageManager::callAsync([written, trackChildren, tracksWithPath, tracksWithAudio, xmlBytes,
+        juce::MessageManager::callAsync([written, trackChildren, tracksWithPath, xmlBytes,
                                          lastSavedPath = juce::String(getSamplePath(0)),
                                          fileOk = dumpFile.existsAsFile(),
                                          filePath = dumpFile.getFullPathName()]
@@ -1159,7 +1088,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
                 "cells written: " + juce::String(written)
                     + "\nTrack nodes: " + juce::String(trackChildren)
                     + "\n  with a path: " + juce::String(tracksWithPath)
-                    + "\n  with embedded audio: " + juce::String(tracksWithAudio)
                     + "\nTrack 1 sample path: " + (lastSavedPath.isEmpty() ? juce::String("(empty)") : lastSavedPath)
                     + "\nXML length: " + juce::String(xmlBytes)
                     + "\nfile written: " + (fileOk ? juce::String("yes") : juce::String("NO"))
@@ -1194,7 +1122,6 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     {
         int trackChildren = 0;
         int withPath = 0;
-        int withAudio = 0;
         for (int child = 0; child < tracker.getNumChildren(); ++child)
         {
             const auto t = tracker.getChild(child);
@@ -1203,15 +1130,13 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             ++trackChildren;
             if (t.getProperty("path").toString().isNotEmpty())
                 ++withPath;
-            if (t.getProperty("audio").toString().isNotEmpty())
-                ++withAudio;
         }
 
         const auto rootType = state.getType().toString();
         const auto cellsLength = tracker.getProperty("cells").toString().length();
         const auto childCount = tracker.getNumChildren();
 
-        juce::MessageManager::callAsync([rootType, childCount, trackChildren, withPath, withAudio, cellsLength]
+        juce::MessageManager::callAsync([rootType, childCount, trackChildren, withPath, cellsLength]
         {
             juce::AlertWindow::showMessageBoxAsync(
                 juce::MessageBoxIconType::InfoIcon,
@@ -1220,7 +1145,6 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                     + "\nTrackerData children: " + juce::String(childCount)
                     + "\nTrack nodes: " + juce::String(trackChildren)
                     + "\n  with a path: " + juce::String(withPath)
-                    + "\n  with embedded audio: " + juce::String(withAudio)
                     + "\ncells string length: " + juce::String(cellsLength));
         });
     }
@@ -1303,24 +1227,17 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        // The audio travels inside the project, so restore from that first.
-        // The path is only a fallback for projects saved before embedding.
-        const auto embedded = track.getProperty("audio").toString();
-        if (embedded.isNotEmpty())
+        // Load the file first without letting the loader reset anything, then
+        // apply the saved settings on top. The other order let the load wipe
+        // them, which is why the sample came back bare and LOOP SLICE reset.
+        const auto path = track.getProperty("path").toString();
+        if (path.isNotEmpty())
         {
-            decodeSampleFromBase64(channel, embedded);
-        }
-        else
-        {
-            const auto path = track.getProperty("path").toString();
-            if (path.isNotEmpty())
+            const juce::File file(path);
+            if (file.existsAsFile())
             {
-                const juce::File file(path);
-                if (file.existsAsFile())
-                {
-                    juce::String error;
-                    loadSample(channel, file, error, false);
-                }
+                juce::String error;
+                loadSample(channel, file, error, false);
             }
         }
 
