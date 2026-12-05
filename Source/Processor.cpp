@@ -1252,16 +1252,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 
     juce::MemoryOutputStream stream(destinationData, false);
     state.writeToStream(stream);
-
-    // DIAGNOSTIC - remove once the save problem is understood.
-    // Writes the state that is actually being handed to the host, so it can be
-    // compared against what the editor shows. Goes beside the library settings
-    // file, a folder that is known to be writable.
-    {
-        const auto dump = librarySettingsFile().getSiblingFile("state-dump.xml");
-        dump.getParentDirectory().createDirectory();
-        dump.replaceWithText(state.toXmlString());
-    }
 }
 
 void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
@@ -1283,14 +1273,14 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     if (!tracker.isValid())
         return;
 
-    // An empty cell string means the host saved from an instance that had no
-    // pattern in it. Clearing the bank in that case throws away whatever is
-    // loaded and restores nothing, which is what made a project reopen with the
-    // same frozen notes every time. Only clear when there is something to load.
+    // The cells are loaded only when the incoming state actually has some. An
+    // empty string means the host saved from an instance with no pattern in it,
+    // and clearing the bank then would throw away what is loaded and put
+    // nothing back. This guard covers the cells ONLY - the track settings below
+    // must always be restored, which is why this is a nested block and not an
+    // early return from the function.
     const auto encoded = tracker.getProperty("cells").toString();
-    if (encoded.isEmpty())
-        return;
-
+    if (encoded.isNotEmpty())
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
         for (auto& pattern : patternBank)
