@@ -30,6 +30,7 @@ public:
     std::function<void(int, int)> onCellSelected;
 
 private:
+    void parentHierarchyChanged() override;
     void selectTrack(int track);
     void timerCallback() override;
     void updateRepaintTimer();
@@ -73,6 +74,7 @@ public:
     std::function<void()> onEdit;
 
 private:
+    void parentHierarchyChanged() override;
     void timerCallback() override;
     void refreshSampleBounds();
     bool hitTestMarker(juce::Point<int> position, int& markerIndex) const;
