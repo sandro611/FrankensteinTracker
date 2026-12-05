@@ -1164,7 +1164,19 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         if (!track.hasType("Track"))
             continue;
 
-        const auto channel = static_cast<int>(track.getProperty("index"));
+        // The channel is taken from the property when it is a sane integer,
+        // and otherwise from the node's position. Hosts do not always hand the
+        // property back as an int, and requiring it here silently dropped the
+        // whole track - which is why the sample and its settings came back
+        // empty while the notes, stored as one string, survived.
+        auto channel = index;
+        if (const auto storedIndex = track.getProperty("index");
+            storedIndex.isInt() || storedIndex.isDouble())
+        {
+            const auto asInt = static_cast<int>(storedIndex);
+            if (asInt >= 0 && asInt < channelCount)
+                channel = asInt;
+        }
         if (channel < 0 || channel >= channelCount)
             continue;
 
