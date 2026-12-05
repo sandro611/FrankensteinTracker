@@ -135,6 +135,23 @@ public:
     bool isSampleMissing(int channel) const;
     juce::String getExpectedSampleName(int channel) const;
 
+    // ---- sample library ----
+    // The folder is remembered in a settings file in the per-user application
+    // data directory, so it survives a reinstall and does not travel with the
+    // project. Entries are the audio files directly inside it.
+    static juce::File librarySettingsFile();
+    juce::File getLibraryFolder() const;
+    void setLibraryFolder(const juce::File& folder, bool saveToDisk);
+    void restoreLibraryFolder();
+    juce::StringArray getLibraryEntries() const;
+    juce::File libraryEntryFile(const juce::String& name) const;
+    bool loadLibraryEntry(int channel, const juce::String& name, juce::String& errorMessage);
+
+    // Writes the track's sample into a subfolder of the library named after it,
+    // plus one file per chop. Returns "<folder>|<chopCount>" on success.
+    juce::String exportCurrentSample(int channel, juce::String& errorMessage);
+    juce::String libraryEntryBaseName(int channel) const;
+
     void setSliceCount(int channel, int count);
     int getSliceCount(int channel) const;
 
@@ -266,6 +283,12 @@ private:
     // be opened, and the path it was expected at.
     std::array<std::atomic<bool>, channelCount> sampleMissing {};
     std::array<juce::String, channelCount> expectedSampleNames {};
+
+    // The chosen library folder. Guarded because the editor reads it while the
+    // audio thread never touches it, but the message thread may set it during
+    // a paint.
+    mutable juce::SpinLock libraryLock;
+    juce::File libraryFolder;
 
     mutable juce::SpinLock settingsLock;
 
