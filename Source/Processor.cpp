@@ -1065,8 +1065,14 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     if (!state.isValid())
         return;
 
-    if (state.hasType("FRANKENSTEIN"))
-        parameters.replaceState(state);
+    // The parameter tree is found wherever it sits rather than only at the
+    // root. Hosts re-wrap the root on some save paths, and requiring the exact
+    // type there lost the pattern, length, tempo and track levels silently
+    // while the cells below still loaded.
+    auto parameterState = state.hasType("FRANKENSTEIN") ? state
+                                                        : state.getChildWithName("FRANKENSTEIN");
+    if (parameterState.isValid())
+        parameters.replaceState(parameterState);
 
     auto tracker = state.getChildWithName("TrackerData");
     if (!tracker.isValid())
