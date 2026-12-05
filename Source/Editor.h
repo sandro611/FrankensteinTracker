@@ -153,6 +153,7 @@ private:
     juce::Slider tempoSlider;
     juce::Slider masterSlider;
     juce::TextButton loadSampleButton { "LOAD SAMPLE" };
+    juce::TextButton saveSampleButton { "SAVE SAMPLE" };
     juce::TextButton chopButton { "EVEN SLICES" };
     juce::TextButton clearButton { "CLEAR PATTERN" };
     juce::TextButton writeCommandButton { "WRITE COMMAND" };
