@@ -1252,6 +1252,16 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 
     juce::MemoryOutputStream stream(destinationData, false);
     state.writeToStream(stream);
+
+    // DIAGNOSTIC - remove once the save problem is understood.
+    // Writes the state that is actually being handed to the host, so it can be
+    // compared against what the editor shows. Goes beside the library settings
+    // file, a folder that is known to be writable.
+    {
+        const auto dump = librarySettingsFile().getSiblingFile("state-dump.xml");
+        dump.getParentDirectory().createDirectory();
+        dump.replaceWithText(state.toXmlString());
+    }
 }
 
 void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
