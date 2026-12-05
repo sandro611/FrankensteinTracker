@@ -1058,8 +1058,12 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
     // DIAGNOSTIC: dump exactly what is being saved so the structure can be
     // inspected. Temporary - remove once the restore is understood.
     {
-        const auto dumpFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        // Written next to the project rather than into a temp folder, so it is
+        // easy to find after a save in Bitwig.
+        const auto dumpFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                                  .getChildFile("FrankensteinTracker")
                                   .getChildFile("FrankensteinTracker-state.xml");
+        dumpFile.getParentDirectory().createDirectory();
         dumpFile.replaceWithText(state.toXmlString());
 
         int trackChildren = 0;
