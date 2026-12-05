@@ -89,24 +89,6 @@ private:
     int playingSliceShown = -1;
 };
 
-// The list model for the sample library panel. It reads its rows straight from
-// the processor, and reports a double-click through a callback so it does not
-// need to know about the editor's type.
-class LibraryListModel final : public juce::ListBoxModel
-{
-public:
-    explicit LibraryListModel(FrankensteinAudioProcessor& processorToUse);
-
-    int getNumRows() override;
-    void paintListBoxItem(int row, juce::Graphics& g, int width, int height, bool selected) override;
-    void listBoxItemDoubleClicked(int row, const juce::MouseEvent& event) override;
-
-    std::function<void(const juce::String&)> onEntryDoubleClicked;
-
-private:
-    FrankensteinAudioProcessor& processor;
-};
-
 class FrankensteinAudioProcessorEditor final : public juce::AudioProcessorEditor
 {
 public:
@@ -127,10 +109,6 @@ private:
     static void styleSlider(juce::Slider& slider, const juce::String& suffix = {});
     static void styleCombo(juce::ComboBox& combo);
     void refreshSampleControls();
-    void refreshLibraryList();
-    void chooseLibraryFolder();
-    void loadLibraryEntryNamed(const juce::String& name);
-    void exportChops();
     void refreshClipButtons();
     void refreshCellSelection(int line, int track);
     void refreshSampleEditLabels();
@@ -145,8 +123,6 @@ private:
     juce::Viewport trackerViewport;
     SampleWaveformView waveform;
     std::unique_ptr<juce::FileChooser> fileChooser;
-    std::unique_ptr<juce::FileChooser> libraryChooser;
-    std::unique_ptr<LibraryListModel> libraryModel;
 
     juce::TextButton runButton { "RUN" };
     juce::ToggleButton hostSyncButton { "HOST SYNC" };
@@ -178,9 +154,6 @@ private:
     juce::Slider masterSlider;
     juce::TextButton loadSampleButton { "LOAD SAMPLE" };
     juce::TextButton chopButton { "EVEN SLICES" };
-    juce::TextButton libraryFolderButton { "LIBRARY FOLDER" };
-    juce::TextButton libraryRefreshButton { "REFRESH" };
-    juce::TextButton saveChopsButton { "SAVE CHOPS" };
     juce::TextButton clearButton { "CLEAR PATTERN" };
     juce::TextButton writeCommandButton { "WRITE COMMAND" };
     juce::TextButton updateCommandButton { "UPDATE COMMAND" };
@@ -206,8 +179,6 @@ private:
     juce::Label tempoLabel;
     juce::Label masterLabel;
     juce::Label sampleNameLabel;
-    juce::Label libraryLabel;
-    juce::ListBox libraryList;
     juce::Label footerLabel;
     juce::Label hotkeyLabel;
 
