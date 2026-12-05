@@ -41,10 +41,8 @@ public:
     struct CommandCell
     {
         int command = CmdNone;
-        int valueX = 0;
-        int valueY = 0;
-
-        bool isEmpty() const { return command == CmdNone && valueX == 0 && valueY == 0; }
+        int valueX = 0;   // first hex digit pair
+        int valueY = 0;   // second hex digit pair
     };
 
     struct Cell
@@ -52,7 +50,7 @@ public:
         int note = -1;
         int velocity = 100;
         int slice = 0;
-        CommandCell command;
+        CommandCell command {};
     };
 
     struct SampleSettings
@@ -70,7 +68,7 @@ public:
 
         // Slice boundaries as fractions of the trimmed region.
         std::array<float, maxSlices + 1> slicePoints {};
-        int slicePointCount = 2;
+        int slicePointCount = 0;
     };
 
     struct SampleView
@@ -95,21 +93,29 @@ public:
     void releaseResources() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
-    void getStateInformation(juce::MemoryBlock& destinationData) override;
-    void setStateInformation(const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const juce::String getName() const override { return "FrankensteinTracker"; }
+    const juce::String getName() const override { return JucePlugin_Name; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return true; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 5.0; }
+
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
     const juce::String getProgramName(int) override { return {}; }
     void changeProgramName(int, const juce::String&) override {}
 
+    void getStateInformation(juce::MemoryBlock& destinationData) override;
+    void setStateInformation(const void* data, int sizeInBytes) override;
+
+    juce::AudioProcessorValueTreeState parameters;
+
+    Cell getCell(int pattern, int channel, int line) const;
+    void setCell(int pattern, int channel, int line, Cell cell);
+    void clearCurrentPattern();
     int getCurrentPattern() const;
     int getPatternLength() const;
     int getPlayingLine() const { return playingLine.load(std::memory_order_relaxed); }
@@ -147,81 +153,80 @@ public:
     void reverseSample(int channel);
     void clearTrim(int channel);
 
-    Cell getCell(int pattern, int channel, int line) const;
-    void setCell(int pattern, int channel, int line, Cell cell);
-    void clearCurrentPattern();
-
     static juce::String commandName(int command);
 
 private:
+    struct Sample;
+
     struct Voice
     {
         bool active = false;
-        const Sample* sample = nullptr;
-
+        Sample* sample = nullptr;
+        double position = 0.0;
         int startSample = 0;
         int endSample = 0;
-        double position = 0.0;
         double playbackRate = 1.0;
         float velocity = 1.0f;
-        bool sourceFinished = false;
 
-        // Command state, reset when the note begins.
-        int retriggerRate = 0;
-        int retriggerRows = 0;
-        int retriggerCount = 0;
-        double retriggerStartFrame = 0.0;
-
-        int arpX = 0;
-        int arpY = 0;
-        int arpPhase = 0;
-        double basePlaybackRate = 1.0;
-
-        double glideTarget = 0.0;
-        double glideSpeed = 0.0;
-
-        int vibratoSpeed = 0;
-        int vibratoDepth = 0;
-
-        int tremoloSpeed = 0;
-        int tremoloDepth = 0;
-
-        float stepGain = 1.0f;
-        float pan = 0.5f;
-
-        double modulationPhase = 0.0;
-
-        // Granular stretch state.
-        double grainReadPosition = 0.0;
-        double grainStretchRatio = 1.0;
-        double grainLengthFrames = 0.0;
-        double grainPhase = 0.0;
-
-        // Snapshot of the track settings at note start, so a mid-note settings
-        // change does not disturb a sounding voice.
         int settingsStart = 0;
         int settingsEnd = 0;
         float settingsGain = 1.0f;
         float settingsFadeIn = 0.0f;
         float settingsFadeOut = 0.0f;
         bool settingsLoop = true;
-        std::array<float, maxSlices + 1> settingsSlicePoints {};
-        int settingsSlicePointCount = 2;
 
-        // Playback readout, published to the editor by processBlock.
+        bool sourceFinished = false;
+
+        // ---- tracker command state, per voice ----
+        // Retrigger: repeat the note this many rows, this many times per row.
+        int retriggerRate = 0;
+        int retriggerRows = 0;
+        int retriggerCount = 0;
+        int retriggerStartFrame = 0;
+
+        // Arpeggio: two intervals cycled on this step.
+        int arpX = 0;
+        int arpY = 0;
+        int arpPhase = 0;
+        double basePlaybackRate = 1.0;
+
+        // Glide: slide towards this rate over the row.
+        double glideTarget = 0.0;
+        double glideSpeed = 0.0;
+
+        // Vibrato and tremolo: speed and depth.
+        int vibratoSpeed = 0, vibratoDepth = 0;
+        int tremoloSpeed = 0, tremoloDepth = 0;
+        double modulationPhase = 0.0;
+
+        // Per-step output shaping.
+        float stepGain = 1.0f;
+        float pan = 0.5f;
+
+        // Granular stretch. The read pointer walks the slice more slowly than
+        // the output plays, and grains are windowed and overlapped to hide the
+        // seams. stretchRatio 1.0 means no stretch; grainFrames is how much
+        // source each grain reads.
+        double grainReadPosition = 0.0;
+        double grainStretchRatio = 1.0;
+        double grainLengthFrames = 0.0;
+        double grainPhase = 0.0;
+
+        // Slice mapping for the playback readout, carried per voice so the
+        // waveform highlight follows whichever voice is actually sounding.
+        std::array<float, maxSlices + 1> settingsSlicePoints {};
+        int settingsSlicePointCount = 0;
         int playingSliceOut = -1;
         float playingPositionOut = 0.0f;
         bool publishReadout = false;
     };
 
-    struct Sample;
+    using Track = std::array<Cell, lineCount>;
+    using Pattern = std::array<Track, channelCount>;
+    using PatternBank = std::array<Pattern, patternCount>;
 
-    juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void initialiseEmptyPatterns();
-
-    void buildEqualSlicePoints(SampleSettings& settings, int sliceCount);
-    static int sliceCountFromPoints(const SampleSettings& settings);
-
     void beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi);
     void stopVoices(juce::MidiBuffer& outputMidi);
     void applyCommand(Voice& voice, const CommandCell& command, int note);
@@ -230,23 +235,24 @@ private:
     static int lineForPpq(double ppq);
     static double ppqForLine(int line);
 
-    juce::AudioProcessorValueTreeState parameters;
+    static void buildEqualSlicePoints(SampleSettings& settings, int sliceCount);
+    static int sliceCountFromPoints(const SampleSettings& settings);
 
-    double preparedSampleRate = 44100.0;
-    double internalPpq = 0.0;
-    bool formatsRegistered = false;
-
-    std::array<std::array<Cell, lineCount>, channelCount> patternBank {};
     mutable juce::SpinLock patternLock;
-
+    PatternBank patternBank {};
     std::array<std::array<Voice, voicesPerTrack>, channelCount> voices {};
     std::array<int, channelCount> voiceCursors {};
     std::array<int, channelCount> activeMidiNotes {};
-
-    std::array<std::atomic<int>, channelCount> playingSlices {};
-    std::array<std::atomic<float>, channelCount> playingPositions {};
     std::atomic<int> playingLine { -1 };
 
+    // Which slice each track is sounding, and how far through it. Written by
+    // the audio thread, read by the editor.
+    std::array<std::atomic<int>, channelCount> playingSlices {};
+    std::array<std::atomic<float>, channelCount> playingPositions {};
+
+    bool formatsRegistered = false;
+    double preparedSampleRate = 44100.0;
+    double internalPpq = 0.0;
     int lastAbsoluteLine = -1;
     int lastPattern = -1;
     int lastPatternLength = 0;
