@@ -42,7 +42,8 @@ juce::StringArray makeLengthNames()
 juce::StringArray makeCommandNames()
 {
     return { "---", "0 Arpeggio", "B Glide", "C Volume", "E Retrigger",
-             "4 Vibrato", "7 Tremolo", "9 Offset", "P Pan", "J Jump", "F Break" };
+             "4 Vibrato", "7 Tremolo", "9 Offset", "P Pan", "J Jump", "F Break",
+             "T Stretch" };
 }
 
 // One letter per command, matching the names above in order.
@@ -60,6 +61,7 @@ char commandLetter(int command)
         case FrankensteinAudioProcessor::CmdPan:       return 'P';
         case FrankensteinAudioProcessor::CmdJump:      return 'J';
         case FrankensteinAudioProcessor::CmdBreak:     return 'F';
+        case FrankensteinAudioProcessor::CmdStretch:   return 'T';
         default:                                       return '-';
     }
 }
@@ -913,6 +915,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
+        button->setColour(juce::TextButton::buttonOffColourId, textColour);
         button->setColour(juce::TextButton::textColourOffId, textColour);
         addAndMakeVisible(*button);
     }
@@ -944,6 +947,29 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     const auto updateCommandInput = [this]
     {
         const auto command = static_cast<FrankensteinAudioProcessor::Command>(commandBox.getSelectedId() - 1);
+
+        // Each command uses its two values differently, so the panel names them
+        // for the command that is selected rather than always saying X and Y.
+        juce::String labelX = "VALUE X";
+        juce::String labelY = "VALUE Y";
+        switch (command)
+        {
+            case FrankensteinAudioProcessor::CmdArpeggio:  labelX = "INTERVAL 1"; labelY = "INTERVAL 2"; break;
+            case FrankensteinAudioProcessor::CmdGlide:     labelX = "SPEED";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdVolume:    labelX = "LEVEL";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdRetrigger: labelX = "REPEATS";    labelY = "ROWS";       break;
+            case FrankensteinAudioProcessor::CmdVibrato:   labelX = "SPEED";      labelY = "DEPTH";      break;
+            case FrankensteinAudioProcessor::CmdTremolo:   labelX = "SPEED";      labelY = "DEPTH";      break;
+            case FrankensteinAudioProcessor::CmdOffset:    labelX = "START";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdPan:       labelX = "POSITION";   labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdStretch:   labelX = "AMOUNT";     labelY = "GRAIN";      break;
+            case FrankensteinAudioProcessor::CmdJump:      labelX = "ORDER";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdBreak:     labelX = "ROW";        labelY = "(unused)";   break;
+            default: break;
+        }
+        commandValueXLabel.setText(labelX, juce::dontSendNotification);
+        commandValueYLabel.setText(labelY, juce::dontSendNotification);
+
         grid.setCommandInput(command, static_cast<int>(commandValueX.getValue()), static_cast<int>(commandValueY.getValue()));
     };
     commandBox.onChange = updateCommandInput;
@@ -1449,7 +1475,7 @@ void FrankensteinAudioProcessorEditor::resized()
     loopButton.setBounds(834, 470, 124, 24);
 
     const auto gridTop = 502;
-    trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
+    trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::viewPortHeight {});
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
 }
