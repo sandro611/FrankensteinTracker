@@ -1052,7 +1052,9 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
         const auto settings = getSampleSettings(channel);
         juce::ValueTree track("Track");
         track.setProperty("index", channel, nullptr);
-        track.setProperty("path", getSamplePath(channel), nullptr);
+        const auto savedPath = getSamplePath(channel);
+        track.setProperty("path", savedPath, nullptr);
+        DBG("FT save path[" << channel << "] len=" << savedPath.length() << " [" << savedPath << "]");
         track.setProperty("startFrame", settings.startFrame, nullptr);
         track.setProperty("endFrame", settings.endFrame, nullptr);
         track.setProperty("gain", settings.gain, nullptr);
@@ -1176,18 +1178,23 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        // The saved settings go in first, whatever happens to the audio file.
-        // They describe the sample that was in the project, so they must
-        // survive even when the file behind them cannot be found - otherwise
-        // LOOP SLICE, the trim, the gain and the tune are all lost on a reopen
-        // and there is nothing to restore them from.
-        const auto path = track.getProperty("path").toString();
+        const auto pathProperty = track.getProperty("path");
+        const auto path = pathProperty.toString();
+        DBG("FT load path[" << channel << "] isString=" << (int) pathProperty.isString()
+            << " len=" << path.length() << " [" << path << "] exists="
+            << (int) juce::File(path).existsAsFile());
+
         if (path.isNotEmpty())
         {
             expectedSampleNames[static_cast<size_t>(channel)] = path;
             samplePaths[static_cast<size_t>(channel)] = path;
         }
 
+        // The saved settings go in first, whatever happens to the audio file.
+        // They describe the sample that was in the project, so they must
+        // survive even when the file behind them cannot be found - otherwise
+        // LOOP SLICE, the trim, the gain and the tune are all lost on a reopen
+        // and there is nothing to restore them from.
         setSampleSettings(channel, settings);
 
         // The audio itself is a best-effort upgrade on top of those settings.
