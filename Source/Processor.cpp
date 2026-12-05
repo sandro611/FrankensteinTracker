@@ -1055,6 +1055,24 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 
     state.addChild(tracker, -1, nullptr);
 
+    // DIAGNOSTIC: dump exactly what is being saved so the structure can be
+    // inspected. Temporary - remove once the restore is understood.
+    {
+        const auto dumpFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("FrankensteinTracker-state.xml");
+        dumpFile.replaceWithText(state.toXmlString());
+
+        int trackChildren = 0;
+        for (int child = 0; child < tracker.getNumChildren(); ++child)
+            if (tracker.getChild(child).hasType("Track"))
+                ++trackChildren;
+
+        DBG("FT save: cells=" << written
+            << " trackChildren=" << trackChildren
+            << " rootType=" << state.getType()
+            << " wroteFile=" << dumpFile.getFullPathName());
+    }
+
     juce::MemoryOutputStream stream(destinationData, false);
     state.writeToStream(stream);
 }
@@ -1077,6 +1095,29 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     auto tracker = state.getChildWithName("TrackerData");
     if (!tracker.isValid())
         return;
+
+    // DIAGNOSTIC: what did the restore actually find? Temporary.
+    {
+        int trackChildren = 0;
+        int withPath = 0;
+        for (int child = 0; child < tracker.getNumChildren(); ++child)
+        {
+            const auto t = tracker.getChild(child);
+            if (!t.hasType("Track"))
+                continue;
+            ++trackChildren;
+            if (t.getProperty("path").toString().isNotEmpty())
+                ++withPath;
+            if (trackChildren == 1)
+                DBG("FT load: first Track index=" << t.getProperty("index")
+                    << " path=" << t.getProperty("path").toString()
+                    << " loopSlices=" << t.getProperty("loopSlices").toString());
+        }
+        DBG("FT load: rootType=" << state.getType()
+            << " trackChildren=" << trackChildren
+            << " withPath=" << withPath
+            << " cellsProp=" << tracker.getProperty("cells").toString().length());
+    }
 
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
