@@ -769,7 +769,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setupLabel(fadeOutLabel, "FADE OUT");
     setupLabel(gainLabel, "GAIN");
     setupLabel(tuneLabel, "TUNE");
-    setupLabel(hotkeyLabel, "COMMANDS   E retrigger   4 vibrato   7 tremolo   0 arpeggio   B glide   9 offset   P pan");
+    setupLabel(hotkeyLabel, "COMMANDS   E retrigger   4 vibrato   7 tremolo   0 arpeggio   B glide   9 offset   P pan   T stretch");
     setupLabel(footerLabel, "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: slice    SHIFT + WHEEL: transpose    RIGHT CLICK: clear cell");
 
     runButton.setClickingTogglesState(true);
@@ -915,7 +915,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
-        button->setColour(juce::TextButton::buttonOffColourId, textColour);
         button->setColour(juce::TextButton::textColourOffId, textColour);
         addAndMakeVisible(*button);
     }
@@ -1390,7 +1389,6 @@ void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
 void FrankensteinAudioProcessorEditor::resized()
 {
     const auto left = 22;
-    const auto full = getWidth() - 44;
 
     brandLabel.setBounds(34, 14, 340, 26);
     subtitleLabel.setBounds(36, 36, 460, 15);
@@ -1475,7 +1473,7 @@ void FrankensteinAudioProcessorEditor::resized()
     loopButton.setBounds(834, 470, 124, 24);
 
     const auto gridTop = 502;
-    trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::viewPortHeight {});
+    trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);
 }
