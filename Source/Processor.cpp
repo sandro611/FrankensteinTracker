@@ -2,6 +2,7 @@
 #include "Editor.h"
 #include <cmath>
 #include <memory>
+#include <vector>
 
 struct FrankensteinAudioProcessor::Sample
 {
@@ -92,8 +93,6 @@ juce::String FrankensteinAudioProcessor::commandName(int command)
         default:           return "None";
     }
 }
-
-
 
 void FrankensteinAudioProcessor::initialiseEmptyPatterns()
 {
@@ -653,7 +652,7 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         const auto index = juce::jlimit(voice.startSample, voice.endSample - 1,
                                         static_cast<int>(voice.position));
         const auto nextIndex = juce::jmin(index + 1, voice.endSample - 1);
-        const auto fraction = static_cast<float>(voice.position - static_cast<double>(index));
+        const auto frameFraction = static_cast<float>(voice.position - static_cast<double>(index));
 
         // Trim fades, measured in frames from the trim points.
         auto fade = 1.0f;
@@ -676,8 +675,8 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         }
 
         const auto gain = voice.velocity * trackGain * voice.settingsGain * fade * voice.stepGain * tremolo;
-        inputLeft = juce::jmap(fraction, audio.getSample(0, index), audio.getSample(0, nextIndex)) * gain;
-        inputRight = juce::jmap(fraction, audio.getSample(1, index), audio.getSample(1, nextIndex)) * gain;
+        inputLeft = juce::jmap(frameFraction, audio.getSample(0, index), audio.getSample(0, nextIndex)) * gain;
+        inputRight = juce::jmap(frameFraction, audio.getSample(1, index), audio.getSample(1, nextIndex)) * gain;
 
         // Vibrato: pitch modulation, folded into the rate the read head moves
         // at, so it bends the note rather than re-reading the sample.
@@ -718,22 +717,22 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         if (voice.settingsSlicePointCount > 1)
         {
             const auto regionLength = static_cast<float>(juce::jmax(1, voice.settingsEnd - voice.settingsStart));
-            const auto fraction = juce::jlimit(0.0f, 1.0f,
+            const auto regionFraction = juce::jlimit(0.0f, 1.0f,
                 static_cast<float>(voice.position - static_cast<double>(voice.settingsStart)) / regionLength);
 
-            auto slice = 0;
+            auto playingSlice = 0;
             for (int i = 1; i < voice.settingsSlicePointCount; ++i)
-                if (fraction >= voice.settingsSlicePoints[static_cast<size_t>(i - 1)])
-                    slice = i - 1;
-            slice = juce::jlimit(0, voice.settingsSlicePointCount - 2, slice);
+                if (regionFraction >= voice.settingsSlicePoints[static_cast<size_t>(i - 1)])
+                    playingSlice = i - 1;
+            playingSlice = juce::jlimit(0, voice.settingsSlicePointCount - 2, playingSlice);
 
-            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(slice)];
-            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(slice + 1)];
+            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
+            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
             const auto within = sliceEnd > sliceStart
-                ? juce::jlimit(0.0f, 1.0f, (fraction - sliceStart) / (sliceEnd - sliceStart))
+                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStart) / (sliceEnd - sliceStart))
                 : 0.0f;
 
-            voice.playingSliceOut = slice;
+            voice.playingSliceOut = playingSlice;
             voice.playingPositionOut = within;
             voice.publishReadout = true;
         }
@@ -771,7 +770,6 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         inputRight *= std::sin(angle);
     }
 
-    voice.sourceFinished = voice.sourceFinished;
     if (voice.sourceFinished && !voice.settingsLoop && voice.retriggerCount <= 0)
         voice.active = false;
 
@@ -812,9 +810,9 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     if (hostSync)
     {
         running = false;
-        if (auto* playHead = getPlayHead())
+        if (auto* transport = getPlayHead())
         {
-            if (const auto position = playHead->getPosition())
+            if (const auto position = transport->getPosition())
             {
                 running = position->getIsPlaying();
                 bpm = position->getBpm().orFallback(bpm);
@@ -1022,24 +1020,23 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         if (!track.hasType("Track"))
             continue;
 
-        const auto channel = track.getProperty("index");
+        const auto channel = static_cast<int>(track.getProperty("index"));
         if (channel < 0 || channel >= channelCount)
             continue;
 
         SampleSettings settings;
-        settings.startFrame = track.getProperty("startFrame", 0);
-        settings.endFrame = track.getProperty("endFrame", 0);
-        settings.gain = track.getProperty("gain", 1.0f);
-        settings.fadeInFrames = track.getProperty("fadeIn", 0.0f);
-        settings.fadeOutFrames = track.getProperty("fadeOut", 0.0f);
-        settings.reverse = track.getProperty("reverse", false);
-        settings.normalize = track.getProperty("normalize", false);
-        settings.loopSlices = track.getProperty("loopSlices", true);
-        settings.tuneSemitones = track.getProperty("tuneSemitones", 0);
-        settings.tuneCents = track.getProperty("tuneCents", 0);
+        settings.startFrame = static_cast<int>(track.getProperty("startFrame"));
+        settings.endFrame = static_cast<int>(track.getProperty("endFrame"));
+        settings.gain = static_cast<float>(track.getProperty("gain"));
+        settings.fadeInFrames = static_cast<float>(track.getProperty("fadeIn"));
+        settings.fadeOutFrames = static_cast<float>(track.getProperty("fadeOut"));
+        settings.reverse = static_cast<bool>(track.getProperty("reverse"));
+        settings.normalize = static_cast<bool>(track.getProperty("normalize"));
+        settings.loopSlices = static_cast<bool>(track.getProperty("loopSlices"));
+        settings.tuneSemitones = static_cast<int>(track.getProperty("tuneSemitones"));
+        settings.tuneCents = static_cast<int>(track.getProperty("tuneCents"));
 
-        const auto sliceCount = static_cast<int>(track.getProperty("sliceCount", 17));
-        settings.slicePointCount = juce::jlimit(2, maxSlices + 1, sliceCount);
+        settings.slicePointCount = juce::jlimit(2, maxSlices + 1, static_cast<int>(track.getProperty("sliceCount")));
 
         const auto encoded = track.getProperty("slicePoints").toString();
         auto points = juce::StringArray::fromTokens(encoded, ",", "");
@@ -1048,7 +1045,7 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        setSampleSettings(static_cast<int>(channel), settings);
+        setSampleSettings(channel, settings);
 
         const auto path = track.getProperty("path").toString();
         if (path.isNotEmpty())
@@ -1057,9 +1054,14 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             if (file.existsAsFile())
             {
                 juce::String error;
-                loadSample(static_cast<int>(channel), file, error);
-                setSampleSettings(static_cast<int>(channel), settings);
+                loadSample(channel, file, error);
+                setSampleSettings(channel, settings);
             }
         }
     }
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new FrankensteinAudioProcessor();
 }
