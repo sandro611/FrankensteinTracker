@@ -3,21 +3,23 @@
 #include <JuceHeader.h>
 #include <array>
 
-inline const auto background = juce::Colour::fromRGB(9, 10, 12);
-inline const auto panel      = juce::Colour::fromRGB(15, 17, 20);
-inline const auto panelRaised= juce::Colour::fromRGB(22, 25, 29);
-inline const auto lineColour = juce::Colour::fromRGB(33, 38, 44);
-inline const auto textColour = juce::Colour::fromRGB(196, 204, 212);
-inline const auto dimText    = juce::Colour::fromRGB(96, 106, 116);
-inline const auto accent     = juce::Colour::fromRGB(126, 214, 178);
-inline const auto warnColour = juce::Colour::fromRGB(214, 168, 106);
-inline const auto commandColour = juce::Colour::fromRGB(176, 143, 208);
+inline const auto background = juce::Colour::fromRGB(12, 10, 9);
+inline const auto panel      = juce::Colour::fromRGB(20, 17, 14);
+inline const auto panelRaised= juce::Colour::fromRGB(28, 24, 20);
+inline const auto lineColour = juce::Colour::fromRGB(40, 35, 30);
+inline const auto textColour = juce::Colour::fromRGB(214, 205, 196);
+inline const auto dimText    = juce::Colour::fromRGB(116, 105, 94);
+inline const auto accent     = juce::Colour::fromRGB(236, 146, 62);   // the main orange
+inline const auto warnColour = juce::Colour::fromRGB(240, 190, 90);   // amber, for trim handles
+inline const auto commandColour = juce::Colour::fromRGB(224, 122, 96); // warmer red-orange
 
+// Eight track colours, all within the orange-to-amber range, so the panel reads
+// as one instrument rather than a rainbow.
 inline const std::array<juce::Colour, 8> trackColours {
-    juce::Colour::fromRGB(126, 214, 178), juce::Colour::fromRGB(122, 168, 208),
-    juce::Colour::fromRGB(208, 172, 122), juce::Colour::fromRGB(176, 152, 208),
-    juce::Colour::fromRGB(208, 138, 152), juce::Colour::fromRGB(122, 190, 188),
-    juce::Colour::fromRGB(206, 186, 132), juce::Colour::fromRGB(154, 172, 208)
+    juce::Colour::fromRGB(236, 146, 62),  juce::Colour::fromRGB(228, 122, 74),
+    juce::Colour::fromRGB(244, 176, 88),  juce::Colour::fromRGB(214, 108, 66),
+    juce::Colour::fromRGB(250, 196, 118), juce::Colour::fromRGB(222, 136, 84),
+    juce::Colour::fromRGB(238, 162, 70),  juce::Colour::fromRGB(206, 116, 92)
 };
 
 inline juce::String hexByte(int value)

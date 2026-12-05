@@ -1675,7 +1675,7 @@ void FrankensteinAudioProcessorEditor::resized()
     fadeInSlider.setBounds(426, 432, 190, 22);
     fadeOutLabel.setBounds(626, 418, 170, 13);
     fadeOutSlider.setBounds(626, 432, 190, 22);
-    clearTrimButton.setBounds(getWidth() - 156, 430, 134, 24);
+    clearTrimButton.setBounds(834, 432, 134, 24);
 
     gainLabel.setBounds(26, 458, 130, 13);
     gainSlider.setBounds(26, 472, 180, 22);
@@ -1686,14 +1686,16 @@ void FrankensteinAudioProcessorEditor::resized()
     reverseSampleButton.setBounds(722, 470, 104, 24);
     loopButton.setBounds(834, 470, 124, 24);
 
-    // The library panel sits in the right-hand column beside the sample edit
-    // controls, which is empty from x 900 rightwards. Nothing else is placed
-    // there, so it cannot overlap another control.
-    libraryLabel.setBounds(900, 398, 160, 13);
-    libraryFolderButton.setBounds(900, 414, 110, 24);
-    libraryRefreshButton.setBounds(1016, 414, 70, 24);
-    saveChopsButton.setBounds(1092, 414, 110, 24);
-    libraryList.setBounds(900, 444, juce::jmax(160, getWidth() - 926), 50);
+    // The library panel gets its own column on the right, x 980 onwards. The
+    // sample-edit controls above are kept clear of it: CLEAR TRIM sits under
+    // the edit block and LOOP SLICE ends well before this column starts.
+    const auto libX = 980;
+    const auto libRight = getWidth() - 26;
+    libraryLabel.setBounds(libX, 398, juce::jmax(120, libRight - libX), 13);
+    libraryFolderButton.setBounds(libX, 414, 100, 24);
+    libraryRefreshButton.setBounds(libX + 106, 414, 62, 24);
+    saveChopsButton.setBounds(libX + 174, 414, 90, 24);
+    libraryList.setBounds(libX, 444, juce::jmax(140, libRight - libX), 50);
 
     const auto gridTop = 502;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
