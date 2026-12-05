@@ -195,6 +195,12 @@ void FrankensteinAudioProcessor::clearCurrentPattern()
 
 bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file, juce::String& errorMessage)
 {
+    return loadSample(channel, file, errorMessage, true);
+}
+
+bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file, juce::String& errorMessage,
+                                            bool resetSettings)
+{
     if (channel < 0 || channel >= channelCount || !file.existsAsFile())
     {
         errorMessage = "Choose an existing audio file.";
@@ -239,6 +245,10 @@ bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file,
         currentSamples[static_cast<size_t>(channel)].store(samplePointer, std::memory_order_release);
     }
 
+    // A fresh load resets the trim, fades and slice layout for the new file.
+    // Restoring saved state supplies its own settings instead, so this is
+    // skipped - otherwise the load wipes them and the sample comes back bare.
+    if (resetSettings)
     {
         const juce::SpinLock::ScopedLockType lock(settingsLock);
         auto& settings = sampleSettings[static_cast<size_t>(channel)];
@@ -762,7 +772,6 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                     voice.grainReadPosition = sliceStart;
             }
 
-            // Two overlapping grains, each windowed by its own ramp.
             auto grainLeft = 0.0f;
             auto grainRight = 0.0f;
             auto windowTotal = 0.0f;
@@ -782,8 +791,8 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                 const auto readNext = juce::jmin(readIndex + 1, voice.endSample - 1);
                 const auto readFraction = static_cast<float>(source - static_cast<double>(readIndex));
 
-                grainLeft += (juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext))) * static_cast<float>(window);
-                grainRight += (juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext))) * static_cast<float>(window);
+                grainLeft += juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext)) * static_cast<float>(window);
+                grainRight += juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext)) * static_cast<float>(window);
                 windowTotal += static_cast<float>(window);
             }
 
@@ -810,10 +819,10 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                     playingSlice = i - 1;
             playingSlice = juce::jlimit(0, voice.settingsSlicePointCount - 2, playingSlice);
 
-            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
-            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
-            const auto within = sliceEnd > sliceStart
-                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStart) / (sliceEnd - sliceStart))
+            const auto sliceStartPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
+            const auto sliceEndPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
+            const auto within = sliceEndPoint > sliceStartPoint
+                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStartPoint) / (sliceEndPoint - sliceStartPoint))
                 : 0.0f;
 
             voice.playingSliceOut = playingSlice;
@@ -1129,8 +1138,9 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        setSampleSettings(channel, settings);
-
+        // Load the file first without letting the loader reset anything, then
+        // apply the saved settings on top. The other order let the load wipe
+        // them, which is why the sample came back bare and LOOP SLICE reset.
         const auto path = track.getProperty("path").toString();
         if (path.isNotEmpty())
         {
@@ -1138,10 +1148,11 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             if (file.existsAsFile())
             {
                 juce::String error;
-                loadSample(channel, file, error);
-                setSampleSettings(channel, settings);
+                loadSample(channel, file, error, false);
             }
         }
+
+        setSampleSettings(channel, settings);
     }
 }
 
