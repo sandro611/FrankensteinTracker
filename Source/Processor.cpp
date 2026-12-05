@@ -95,7 +95,6 @@ juce::String FrankensteinAudioProcessor::commandName(int command)
         case CmdPan:       return "Pan";
         case CmdJump:      return "Jump";
         case CmdBreak:     return "Break";
-        case CmdStretch:   return "Stretch";
         default:           return "None";
     }
 }
@@ -783,8 +782,8 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                 const auto readNext = juce::jmin(readIndex + 1, voice.endSample - 1);
                 const auto readFraction = static_cast<float>(source - static_cast<double>(readIndex));
 
-                grainLeft += juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext)) * static_cast<float>(window);
-                grainRight += juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext)) * static_cast<float>(window);
+                grainLeft += (juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext))) * static_cast<float>(window);
+                grainRight += (juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext))) * static_cast<float>(window);
                 windowTotal += static_cast<float>(window);
             }
 
@@ -811,10 +810,10 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                     playingSlice = i - 1;
             playingSlice = juce::jlimit(0, voice.settingsSlicePointCount - 2, playingSlice);
 
-            const auto sliceStartPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
-            const auto sliceEndPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
-            const auto within = sliceEndPoint > sliceStartPoint
-                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStartPoint) / (sliceEndPoint - sliceStartPoint))
+            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
+            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
+            const auto within = sliceEnd > sliceStart
+                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStart) / (sliceEnd - sliceStart))
                 : 0.0f;
 
             voice.playingSliceOut = playingSlice;

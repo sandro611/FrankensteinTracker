@@ -10,8 +10,8 @@ public:
 
     void setNoteInput(int note, int velocity, int slice);
     void setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY);
-
     void applyCommandToSelectedLine();
+
     void setSelectedTrack(int track);
     void setSelectedLine(int line);
     int getSelectedTrack() const { return selectedTrack; }
