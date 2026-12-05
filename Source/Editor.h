@@ -11,6 +11,8 @@ public:
     void setNoteInput(int note, int velocity, int slice);
     void setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY);
     void applyCommandToSelectedLine();
+    void toggleCommandOnSelectedLine();
+    void copyPatternToPattern(int fromPattern, int toPattern);
 
     void setSelectedTrack(int track);
     void setSelectedLine(int line);
@@ -154,6 +156,12 @@ private:
     juce::TextButton chopButton { "EVEN SLICES" };
     juce::TextButton clearButton { "CLEAR PATTERN" };
     juce::TextButton writeCommandButton { "WRITE COMMAND" };
+    juce::TextButton updateCommandButton { "UPDATE COMMAND" };
+
+    juce::Label copyLabel;
+    juce::ComboBox copyFromBox;
+    juce::ComboBox copyToBox;
+    juce::TextButton copyPatternButton { "COPY" };
 
     juce::Label brandLabel;
     juce::Label subtitleLabel;
