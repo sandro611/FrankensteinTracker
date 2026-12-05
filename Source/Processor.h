@@ -135,16 +135,6 @@ public:
     bool isSampleMissing(int channel) const;
     juce::String getExpectedSampleName(int channel) const;
 
-    // The sample audio is stored inside the project as compressed data, so a
-    // sample survives the original file moving or being deleted.
-    juce::String encodeSampleAsBase64(int channel) const;
-    bool decodeSampleFromBase64(int channel, const juce::String& encoded);
-
-    // Pack this track's sample audio into the project state, so it saves with
-    // the project instead of depending on the file at its path. Called from
-    // the Save Sample button, not from a host save.
-    void embedCurrentSample(int channel);
-
     void setSliceCount(int channel, int count);
     int getSliceCount(int channel) const;
 
@@ -276,11 +266,6 @@ private:
     // be opened, and the path it was expected at.
     std::array<std::atomic<bool>, channelCount> sampleMissing {};
     std::array<juce::String, channelCount> expectedSampleNames {};
-
-    // Packed sample audio, held between the button press and the next save,
-    // and put back into this array when a project carrying one is loaded.
-    std::array<juce::String, channelCount> embeddedSamples {};
-    std::array<juce::SpinLock, channelCount> embeddedLocks {};
 
     mutable juce::SpinLock settingsLock;
 
