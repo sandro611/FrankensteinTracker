@@ -129,6 +129,11 @@ public:
     int getPlayingSlice(int channel) const;
     juce::String getSamplePath(int channel) const;
 
+    // The sample audio is stored inside the project as compressed data, so a
+    // sample survives the original file moving or being deleted.
+    juce::String encodeSampleAsBase64(int channel) const;
+    bool decodeSampleFromBase64(int channel, const juce::String& encoded);
+
     void setSliceCount(int channel, int count);
     int getSliceCount(int channel) const;
 
