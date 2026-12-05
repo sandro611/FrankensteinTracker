@@ -1155,6 +1155,12 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     };
     sliceBox.onChange = [this]
     {
+        // Setting the box from the processor also fires this. Without the flag,
+        // a reopen would write the box's contents back as the user's choice -
+        // which is how a restored slice count got flattened to 1.
+        if (updatingFromModel)
+            return;
+
         const auto track = selectedTrackBox.getSelectedId() - 1;
         processor.setSliceCount(track, sliceBox.getSelectedId());
         grid.setNoteInput(noteInputBox.getSelectedId() - 1, static_cast<int>(velocitySlider.getValue()), sliceBox.getSelectedId() - 1);
@@ -1226,8 +1232,11 @@ void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
     const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
                                     selectedTrackBox.getSelectedId() - 1);
 
-    // Track selection and the sample row.
+    // Track selection and the sample row. The flag stops the box's own change
+    // handler writing these values back as if the user had chosen them.
+    updatingFromModel = true;
     sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
+    updatingFromModel = false;
     waveform.setTrack(track);
     refreshSampleControls();
 
