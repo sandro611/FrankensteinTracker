@@ -1055,46 +1055,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 
     state.addChild(tracker, -1, nullptr);
 
-    // DIAGNOSTIC: dump exactly what is being saved so the structure can be
-    // inspected. Temporary - remove once the restore is understood.
-    {
-        const auto dumpFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-                                  .getChildFile("FrankensteinTracker")
-                                  .getChildFile("FrankensteinTracker-state.xml");
-        dumpFile.getParentDirectory().createDirectory();
-        dumpFile.replaceWithText(state.toXmlString());
-
-        int trackChildren = 0;
-        int tracksWithPath = 0;
-        for (int child = 0; child < tracker.getNumChildren(); ++child)
-        {
-            const auto t = tracker.getChild(child);
-            if (!t.hasType("Track"))
-                continue;
-            ++trackChildren;
-            if (t.getProperty("path").toString().isNotEmpty())
-                ++tracksWithPath;
-        }
-
-        const auto xmlBytes = state.toXmlString().length();
-        juce::MessageManager::callAsync([written, trackChildren, tracksWithPath, xmlBytes,
-                                         lastSavedPath = juce::String(getSamplePath(0)),
-                                         fileOk = dumpFile.existsAsFile(),
-                                         filePath = dumpFile.getFullPathName()]
-        {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::InfoIcon,
-                "FT save report",
-                "cells written: " + juce::String(written)
-                    + "\nTrack nodes: " + juce::String(trackChildren)
-                    + "\n  with a path: " + juce::String(tracksWithPath)
-                    + "\nTrack 1 sample path: " + (lastSavedPath.isEmpty() ? juce::String("(empty)") : lastSavedPath)
-                    + "\nXML length: " + juce::String(xmlBytes)
-                    + "\nfile written: " + (fileOk ? juce::String("yes") : juce::String("NO"))
-                    + "\n" + filePath);
-        });
-    }
-
     juce::MemoryOutputStream stream(destinationData, false);
     state.writeToStream(stream);
 }
@@ -1117,37 +1077,6 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     auto tracker = state.getChildWithName("TrackerData");
     if (!tracker.isValid())
         return;
-
-    // DIAGNOSTIC: what did the restore actually find? Temporary.
-    {
-        int trackChildren = 0;
-        int withPath = 0;
-        for (int child = 0; child < tracker.getNumChildren(); ++child)
-        {
-            const auto t = tracker.getChild(child);
-            if (!t.hasType("Track"))
-                continue;
-            ++trackChildren;
-            if (t.getProperty("path").toString().isNotEmpty())
-                ++withPath;
-        }
-
-        const auto rootType = state.getType().toString();
-        const auto cellsLength = tracker.getProperty("cells").toString().length();
-        const auto childCount = tracker.getNumChildren();
-
-        juce::MessageManager::callAsync([rootType, childCount, trackChildren, withPath, cellsLength]
-        {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::InfoIcon,
-                "FT load report",
-                "root node type: " + rootType
-                    + "\nTrackerData children: " + juce::String(childCount)
-                    + "\nTrack nodes: " + juce::String(trackChildren)
-                    + "\n  with a path: " + juce::String(withPath)
-                    + "\ncells string length: " + juce::String(cellsLength));
-        });
-    }
 
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
