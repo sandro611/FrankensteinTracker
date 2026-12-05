@@ -601,6 +601,9 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         voice.settingsFadeIn = settings.fadeInFrames;
         voice.settingsFadeOut = settings.fadeOutFrames;
         voice.settingsLoop = settings.loopSlices;
+        voice.settingsSlicePoints = settings.slicePoints;
+        voice.settingsSlicePointCount = settings.slicePointCount;
+        voice.publishReadout = false;
 
         const auto semitoneOffset = static_cast<double>(cell.note - 60 + settings.tuneSemitones)
                                   + static_cast<double>(settings.tuneCents) / 100.0;
@@ -708,6 +711,32 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         voice.modulationPhase += 1.0 / juce::jmax(1.0, hostSampleRate);
 
         voice.position += advanceRate;
+
+        // Publish the playback readout for the waveform highlight. The frame is
+        // mapped against the trim region through the slice points, so a
+        // hand-dragged slice lights correctly rather than by equal division.
+        if (voice.settingsSlicePointCount > 1)
+        {
+            const auto regionLength = static_cast<float>(juce::jmax(1, voice.settingsEnd - voice.settingsStart));
+            const auto fraction = juce::jlimit(0.0f, 1.0f,
+                static_cast<float>(voice.position - static_cast<double>(voice.settingsStart)) / regionLength);
+
+            auto slice = 0;
+            for (int i = 1; i < voice.settingsSlicePointCount; ++i)
+                if (fraction >= voice.settingsSlicePoints[static_cast<size_t>(i - 1)])
+                    slice = i - 1;
+            slice = juce::jlimit(0, voice.settingsSlicePointCount - 2, slice);
+
+            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(slice)];
+            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(slice + 1)];
+            const auto within = sliceEnd > sliceStart
+                ? juce::jlimit(0.0f, 1.0f, (fraction - sliceStart) / (sliceEnd - sliceStart))
+                : 0.0f;
+
+            voice.playingSliceOut = slice;
+            voice.playingPositionOut = within;
+            voice.publishReadout = true;
+        }
 
         if (voice.position < static_cast<double>(voice.startSample)
             || voice.position >= static_cast<double>(voice.endSample))
@@ -830,7 +859,19 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
             float mixedRight = 0.0f;
             for (int channel = 0; channel < channelCount; ++channel)
                 for (auto& voice : voices[static_cast<size_t>(channel)])
+                {
                     renderVoice(voice, trackGains[static_cast<size_t>(channel)], preparedSampleRate, mixedLeft, mixedRight);
+
+                    // The voice published what it is sounding; lift it into the
+                    // per-track readout the waveform view reads.
+                    if (voice.publishReadout)
+                    {
+                        const auto trackIndex = static_cast<size_t>(channel);
+                        playingSlices[trackIndex].store(voice.playingSliceOut, std::memory_order_relaxed);
+                        playingPositions[trackIndex].store(voice.playingPositionOut, std::memory_order_relaxed);
+                        voice.publishReadout = false;
+                    }
+                }
 
             const auto outputLeft = std::tanh(mixedLeft * master);
             const auto outputRight = std::tanh(mixedRight * master);
@@ -900,192 +941,125 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
         const auto settings = getSampleSettings(channel);
         juce::ValueTree track("Track");
         track.setProperty("index", channel, nullptr);
-        track.setProperty("samplePath", getSamplePath(channel), nullptr);
-        track.setProperty("slices", getSliceCount(channel), nullptr);
+        track.setProperty("path", getSamplePath(channel), nullptr);
         track.setProperty("startFrame", settings.startFrame, nullptr);
         track.setProperty("endFrame", settings.endFrame, nullptr);
         track.setProperty("gain", settings.gain, nullptr);
         track.setProperty("fadeIn", settings.fadeInFrames, nullptr);
         track.setProperty("fadeOut", settings.fadeOutFrames, nullptr);
-        track.setProperty("reverseSample", settings.reverse, nullptr);
+        track.setProperty("reverse", settings.reverse, nullptr);
         track.setProperty("normalize", settings.normalize, nullptr);
         track.setProperty("loopSlices", settings.loopSlices, nullptr);
         track.setProperty("tuneSemitones", settings.tuneSemitones, nullptr);
         track.setProperty("tuneCents", settings.tuneCents, nullptr);
+        track.setProperty("sliceCount", settings.slicePointCount, nullptr);
 
-        juce::String points;
+        juce::String slicePoints;
         for (int i = 0; i < settings.slicePointCount; ++i)
-            points << juce::String(settings.slicePoints[static_cast<size_t>(i)], 6) << ',';
-        track.setProperty("slicePoints", points, nullptr);
+            slicePoints << juce::String(settings.slicePoints[static_cast<size_t>(i)], 6) << ',';
+        track.setProperty("slicePoints", slicePoints, nullptr);
 
         tracker.addChild(track, -1, nullptr);
     }
 
     state.addChild(tracker, -1, nullptr);
-    if (auto xml = state.createXml())
-        copyXmlToBinary(*xml, destinationData);
+
+    juce::MemoryOutputStream stream(destinationData, false);
+    state.writeToStream(stream);
 }
 
 void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary(data, sizeInBytes))
-    {
-        auto state = juce::ValueTree::fromXml(*xml);
-        if (!state.isValid())
-            return;
+    auto state = juce::ValueTree::readFromData(data, static_cast<size_t>(sizeInBytes));
+    if (!state.isValid())
+        return;
 
-        std::array<juce::String, channelCount> paths {};
-        std::array<SampleSettings, channelCount> savedSettings {};
-        for (int channel = 0; channel < channelCount; ++channel)
-            buildEqualSlicePoints(savedSettings[static_cast<size_t>(channel)], 16);
-
-        const auto tracker = state.getChildWithName("TrackerData");
-        if (tracker.isValid())
-        {
-            // Each stored entry carries its own coordinates, so the restore
-            // walks only the cells that were written rather than all 16,384 of
-            // them. On an empty project that is no work at all.
-            const auto tokens = juce::StringArray::fromTokens(tracker.getProperty("cells").toString(), ",", {});
-            {
-                const juce::SpinLock::ScopedLockType lock(patternLock);
-                for (auto& pattern : patternBank)
-                    for (auto& track : pattern)
-                        for (auto& cell : track)
-                            cell = {};
-
-                for (const auto& token : tokens)
-                {
-                    if (token.isEmpty())
-                        continue;
-
-                    const auto fields = juce::StringArray::fromTokens(token, ":", {});
-                    if (fields.size() < 6)
-                        continue;
-
-                    const auto pattern = fields[0].getIntValue();
-                    const auto track = fields[1].getIntValue();
-                    const auto line = fields[2].getIntValue();
-                    if (pattern < 0 || pattern >= patternCount
-                        || track < 0 || track >= channelCount
-                        || line < 0 || line >= lineCount)
-                        continue;
-
-                    auto& cell = patternBank[static_cast<size_t>(pattern)]
-                                           [static_cast<size_t>(track)]
-                                           [static_cast<size_t>(line)];
-
-                    cell.note = juce::jlimit(-1, 127, fields[3].getIntValue());
-                    cell.velocity = juce::jlimit(1, 127, fields[4].getIntValue());
-                    cell.slice = juce::jlimit(0, 31, fields[5].getIntValue());
-
-                    if (fields.size() >= 9)
-                    {
-                        cell.command.command = juce::jlimit(0, numCommands - 1, fields[6].getIntValue());
-                        cell.command.valueX = juce::jlimit(0, 255, fields[7].getIntValue());
-                        cell.command.valueY = juce::jlimit(0, 255, fields[8].getIntValue());
-                    }
-                }
-            }
-
-            for (int child = 0; child < tracker.getNumChildren(); ++child)
-            {
-                const auto track = tracker.getChild(child);
-                if (!track.hasType("Track"))
-                    continue;
-
-                const auto channel = juce::jlimit(0, channelCount - 1, static_cast<int>(track.getProperty("index", 0)));
-                const auto index = static_cast<size_t>(channel);
-                paths[index] = track.getProperty("samplePath").toString();
-
-                auto& settings = savedSettings[index];
-                settings.startFrame = static_cast<int>(track.getProperty("startFrame", 0));
-                settings.endFrame = static_cast<int>(track.getProperty("endFrame", 0));
-                settings.gain = static_cast<float>(static_cast<double>(track.getProperty("gain", 1.0f)));
-                settings.fadeInFrames = static_cast<float>(static_cast<double>(track.getProperty("fadeIn", 0.0f)));
-                settings.fadeOutFrames = static_cast<float>(static_cast<double>(track.getProperty("fadeOut", 0.0f)));
-                settings.reverse = static_cast<bool>(track.getProperty("reverseSample", false));
-                settings.normalize = static_cast<bool>(track.getProperty("normalize", false));
-                settings.loopSlices = static_cast<bool>(track.getProperty("loopSlices", true));
-                settings.tuneSemitones = juce::jlimit(-24, 24, static_cast<int>(track.getProperty("tuneSemitones", 0)));
-                settings.tuneCents = juce::jlimit(-100, 100, static_cast<int>(track.getProperty("tuneCents", 0)));
-
-                const auto savedSliceCount = juce::jlimit(1, maxSlices, static_cast<int>(track.getProperty("slices", 16)));
-                buildEqualSlicePoints(settings, savedSliceCount);
-
-                const auto pointTokens = juce::StringArray::fromTokens(track.getProperty("slicePoints").toString(), ",", {});
-                if (pointTokens.size() >= 2)
-                {
-                    const auto count = juce::jmin(pointTokens.size(), maxSlices + 1);
-                    for (int i = 0; i < count; ++i)
-                        settings.slicePoints[static_cast<size_t>(i)] = juce::jlimit(0.0f, 1.0f, pointTokens[i].getFloatValue());
-                    settings.slicePointCount = count;
-                    settings.slicePoints[0] = 0.0f;
-                    settings.slicePoints[static_cast<size_t>(count - 1)] = 1.0f;
-                }
-            }
-            state.removeChild(tracker, nullptr);
-        }
-
+    if (state.hasType("FRANKENSTEIN"))
         parameters.replaceState(state);
 
-        // The sample files are re-read here. With nothing loaded this loop does
-        // no file work at all.
-        for (int channel = 0; channel < channelCount; ++channel)
+    auto tracker = state.getChildWithName("TrackerData");
+    if (!tracker.isValid())
+        return;
+
+    {
+        const juce::SpinLock::ScopedLockType lock(patternLock);
+        for (auto& pattern : patternBank)
+            for (auto& track : pattern)
+                for (auto& cell : track)
+                    cell = {};
+
+        const auto encoded = tracker.getProperty("cells").toString();
+        auto tokens = juce::StringArray::fromTokens(encoded, ",", "");
+        for (const auto& token : tokens)
         {
-            const auto index = static_cast<size_t>(channel);
-            const auto path = paths[index];
-            currentSamples[index].store(nullptr, std::memory_order_release);
-            {
-                const juce::SpinLock::ScopedLockType lock(sampleLock);
-                samplePaths[index] = path;
-            }
-            if (path.isNotEmpty())
-            {
-                // The readers must be registered before any file is opened.
-                // Restoring state can happen before prepareToPlay, and without
-                // this the sample reads as an unopenable file and is dropped
-                // silently.
-                if (!formatsRegistered)
-                {
-                    formatManager.registerBasicFormats();
-                    formatsRegistered = true;
-                }
+            if (token.isEmpty())
+                continue;
 
-                juce::String error;
-                if (!loadSample(channel, juce::File(path), error))
-                {
-                    // Keep the path so the sample comes back if the file
-                    // reappears, and say so rather than failing quietly.
-                    DBG("FrankensteinTracker: could not reload sample " << path << " - " << error);
-                }
-            }
+            auto fields = juce::StringArray::fromTokens(token, ":", "");
+            if (fields.size() < 9)
+                continue;
 
-            // Applied last, and explicitly: loadSample rebuilds parts of the
-            // settings block, so the saved values must land after everything
-            // that touches them. This is what kept Loop Slices coming back on.
-            auto restored = savedSettings[index];
-            restored.loopSlices = savedSettings[index].loopSlices;
-            restored.startFrame = savedSettings[index].startFrame;
-            restored.endFrame = savedSettings[index].endFrame;
-            restored.gain = savedSettings[index].gain;
-            restored.fadeInFrames = savedSettings[index].fadeInFrames;
-            restored.fadeOutFrames = savedSettings[index].fadeOutFrames;
-            restored.reverse = savedSettings[index].reverse;
-            restored.normalize = savedSettings[index].normalize;
-            restored.tuneSemitones = savedSettings[index].tuneSemitones;
-            restored.tuneCents = savedSettings[index].tuneCents;
-            setSampleSettings(channel, restored);
+            const auto pattern = fields[0].getIntValue();
+            const auto track = fields[1].getIntValue();
+            const auto line = fields[2].getIntValue();
+            if (pattern < 0 || pattern >= patternCount || track < 0 || track >= channelCount || line < 0 || line >= lineCount)
+                continue;
+
+            Cell cell;
+            cell.note = fields[3].getIntValue();
+            cell.velocity = fields[4].getIntValue();
+            cell.slice = fields[5].getIntValue();
+            cell.command.command = fields[6].getIntValue();
+            cell.command.valueX = fields[7].getIntValue();
+            cell.command.valueY = fields[8].getIntValue();
+            patternBank[static_cast<size_t>(pattern)][static_cast<size_t>(track)][static_cast<size_t>(line)] = cell;
         }
     }
-}
 
+    for (int index = 0; index < tracker.getNumChildren(); ++index)
+    {
+        const auto track = tracker.getChild(index);
+        if (!track.hasType("Track"))
+            continue;
 
-juce::AudioProcessorEditor* FrankensteinAudioProcessor::createEditor()
-{
-    return new FrankensteinAudioProcessorEditor(*this);
-}
+        const auto channel = track.getProperty("index");
+        if (channel < 0 || channel >= channelCount)
+            continue;
 
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new FrankensteinAudioProcessor();
+        SampleSettings settings;
+        settings.startFrame = track.getProperty("startFrame", 0);
+        settings.endFrame = track.getProperty("endFrame", 0);
+        settings.gain = track.getProperty("gain", 1.0f);
+        settings.fadeInFrames = track.getProperty("fadeIn", 0.0f);
+        settings.fadeOutFrames = track.getProperty("fadeOut", 0.0f);
+        settings.reverse = track.getProperty("reverse", false);
+        settings.normalize = track.getProperty("normalize", false);
+        settings.loopSlices = track.getProperty("loopSlices", true);
+        settings.tuneSemitones = track.getProperty("tuneSemitones", 0);
+        settings.tuneCents = track.getProperty("tuneCents", 0);
+
+        const auto sliceCount = static_cast<int>(track.getProperty("sliceCount", 17));
+        settings.slicePointCount = juce::jlimit(2, maxSlices + 1, sliceCount);
+
+        const auto encoded = track.getProperty("slicePoints").toString();
+        auto points = juce::StringArray::fromTokens(encoded, ",", "");
+        for (int i = 0; i < settings.slicePointCount && i < points.size(); ++i)
+            settings.slicePoints[static_cast<size_t>(i)] = points[i].getFloatValue();
+        settings.slicePoints[0] = 0.0f;
+        settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
+
+        setSampleSettings(static_cast<int>(channel), settings);
+
+        const auto path = track.getProperty("path").toString();
+        if (path.isNotEmpty())
+        {
+            const juce::File file(path);
+            if (file.existsAsFile())
+            {
+                juce::String error;
+                loadSample(static_cast<int>(channel), file, error);
+                setSampleSettings(static_cast<int>(channel), settings);
+            }
+        }
+    }
 }
