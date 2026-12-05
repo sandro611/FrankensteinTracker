@@ -981,16 +981,33 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
 {
     auto state = parameters.copyState();
     juce::ValueTree tracker("TrackerData");
+
+    // Only cells that actually hold something are written, each with its own
+    // pattern/track/line. Writing all 16,384 cells as text took long enough
+    // that Bitwig gave up waiting for the state, which is what its "did not
+    // save its state within a reasonable time" message meant. An empty project
+    // now writes nothing at all.
     juce::String encoded;
+    int written = 0;
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
-        for (const auto& pattern : patternBank)
+        for (int pattern = 0; pattern < patternCount; ++pattern)
         {
-            for (const auto& track : pattern)
+            for (int track = 0; track < channelCount; ++track)
             {
-                for (const auto& cell : track)
+                for (int line = 0; line < lineCount; ++line)
                 {
-                    encoded << cell.note << ':' << cell.velocity << ':' << cell.slice;
+                    const auto& cell = patternBank[static_cast<size_t>(pattern)]
+                                                  [static_cast<size_t>(track)]
+                                                  [static_cast<size_t>(line)];
+
+                    const auto hasEffect = cell.effects[0].effect != noEffect
+                                        || cell.effects[1].effect != noEffect;
+                    if (cell.note < 0 && !hasEffect)
+                        continue;
+
+                    encoded << pattern << ':' << track << ':' << line
+                            << ':' << cell.note << ':' << cell.velocity << ':' << cell.slice;
                     for (const auto& slot : cell.effects)
                     {
                         encoded << ':' << slot.effect << ':' << slot.amount;
@@ -998,11 +1015,13 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
                             encoded << ':' << param;
                     }
                     encoded << ',';
+                    ++written;
                 }
             }
         }
     }
     tracker.setProperty("cells", encoded, nullptr);
+    tracker.setProperty("cellCount", written, nullptr);
 
     for (int channel = 0; channel < channelCount; ++channel)
     {
@@ -1051,6 +1070,9 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         const auto tracker = state.getChildWithName("TrackerData");
         if (tracker.isValid())
         {
+            // Each stored entry carries its own coordinates, so the restore
+            // walks only the cells that were written rather than all 16,384 of
+            // them. On an empty project that is no work at all.
             const auto tokens = juce::StringArray::fromTokens(tracker.getProperty("cells").toString(), ",", {});
             {
                 const juce::SpinLock::ScopedLockType lock(patternLock);
@@ -1059,40 +1081,49 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                         for (auto& cell : track)
                             cell = {};
 
-                int tokenIndex = 0;
-                for (auto& pattern : patternBank)
-                    for (auto& track : pattern)
-                        for (auto& cell : track)
+                for (const auto& token : tokens)
+                {
+                    if (token.isEmpty())
+                        continue;
+
+                    const auto fields = juce::StringArray::fromTokens(token, ":", {});
+                    if (fields.size() < 6)
+                        continue;
+
+                    const auto pattern = fields[0].getIntValue();
+                    const auto track = fields[1].getIntValue();
+                    const auto line = fields[2].getIntValue();
+                    if (pattern < 0 || pattern >= patternCount
+                        || track < 0 || track >= channelCount
+                        || line < 0 || line >= lineCount)
+                        continue;
+
+                    auto& cell = patternBank[static_cast<size_t>(pattern)]
+                                           [static_cast<size_t>(track)]
+                                           [static_cast<size_t>(line)];
+
+                    cell.note = juce::jlimit(-1, 127, fields[3].getIntValue());
+                    cell.velocity = juce::jlimit(1, 127, fields[4].getIntValue());
+                    cell.slice = juce::jlimit(0, 31, fields[5].getIntValue());
+
+                    for (int slot = 0; slot < effectSlots; ++slot)
+                    {
+                        const auto base = 6 + slot * effectParamCount;
+                        if (fields.size() > base + 1)
                         {
-                            if (tokenIndex >= tokens.size())
-                                continue;
-
-                            const auto fields = juce::StringArray::fromTokens(tokens[tokenIndex++], ":", {});
-                            if (fields.size() >= 3)
-                            {
-                                cell.note = juce::jlimit(-1, 127, fields[0].getIntValue());
-                                cell.velocity = juce::jlimit(1, 127, fields[1].getIntValue());
-                                cell.slice = juce::jlimit(0, 31, fields[2].getIntValue());
-
-                                for (int slot = 0; slot < effectSlots; ++slot)
-                                {
-                                    const auto base = 3 + slot * effectParamCount;
-                                    if (fields.size() > base + 1)
-                                    {
-                                        cell.effects[static_cast<size_t>(slot)].effect =
-                                            juce::jlimit(noEffect, granularEffect, fields[base].getIntValue());
-                                        cell.effects[static_cast<size_t>(slot)].amount =
-                                            juce::jlimit(0, 127, fields[base + 1].getIntValue());
-                                    }
-                                    for (int p = 0; p < effectParamCount - 1; ++p)
-                                    {
-                                        if (fields.size() > base + 2 + p)
-                                            cell.effects[static_cast<size_t>(slot)].params[static_cast<size_t>(p)] =
-                                                juce::jlimit(0, 127, fields[base + 2 + p].getIntValue());
-                                    }
-                                }
-                            }
+                            cell.effects[static_cast<size_t>(slot)].effect =
+                                juce::jlimit(noEffect, granularEffect, fields[base].getIntValue());
+                            cell.effects[static_cast<size_t>(slot)].amount =
+                                juce::jlimit(0, 127, fields[base + 1].getIntValue());
                         }
+                        for (int prm = 0; prm < effectParamCount - 1; ++prm)
+                        {
+                            if (fields.size() > base + 2 + prm)
+                                cell.effects[static_cast<size_t>(slot)].params[static_cast<size_t>(prm)] =
+                                    juce::jlimit(0, 127, fields[base + 2 + prm].getIntValue());
+                        }
+                    }
+                }
             }
 
             for (int child = 0; child < tracker.getNumChildren(); ++child)
@@ -1135,6 +1166,9 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         }
 
         parameters.replaceState(state);
+
+        // The sample files are re-read here. With nothing loaded this loop does
+        // no file work at all.
         for (int channel = 0; channel < channelCount; ++channel)
         {
             const auto index = static_cast<size_t>(channel);
@@ -1154,6 +1188,7 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         }
     }
 }
+
 
 juce::AudioProcessorEditor* FrankensteinAudioProcessor::createEditor()
 {
