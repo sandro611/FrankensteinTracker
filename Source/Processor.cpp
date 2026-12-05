@@ -1,5 +1,6 @@
 #include "Processor.h"
 #include "Editor.h"
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -50,6 +51,10 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
     for (auto& settings : sampleSettings)
         buildEqualSlicePoints(settings, 16);
     initialiseEmptyPatterns();
+
+    // The library folder is remembered across sessions and projects, so it is
+    // read back at construction rather than stored in any project state.
+    restoreLibraryFolder();
 }
 
 FrankensteinAudioProcessor::~FrankensteinAudioProcessor() = default;
@@ -320,6 +325,208 @@ juce::String FrankensteinAudioProcessor::getSamplePath(int channel) const
         return {};
     const juce::SpinLock::ScopedLockType lock(sampleLock);
     return samplePaths[static_cast<size_t>(channel)];
+}
+
+// ---- sample library -------------------------------------------------------
+
+// The library folder is remembered in a small settings file in the per-user
+// application data directory, not in the project. That way it survives a
+// reinstall and does not travel with a project.
+juce::File FrankensteinAudioProcessor::librarySettingsFile()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+             .getChildFile("FrankensteinTracker")
+             .getChildFile("library.txt");
+}
+
+juce::File FrankensteinAudioProcessor::getLibraryFolder() const
+{
+    const juce::SpinLock::ScopedLockType lock(libraryLock);
+    return libraryFolder;
+}
+
+void FrankensteinAudioProcessor::setLibraryFolder(const juce::File& folder, bool saveToDisk)
+{
+    {
+        const juce::SpinLock::ScopedLockType lock(libraryLock);
+        libraryFolder = folder;
+    }
+
+    if (saveToDisk && folder.isDirectory())
+    {
+        const auto settings = librarySettingsFile();
+        settings.getParentDirectory().createDirectory();
+        settings.replaceWithText(folder.getFullPathName());
+    }
+}
+
+void FrankensteinAudioProcessor::restoreLibraryFolder()
+{
+    const auto settings = librarySettingsFile();
+    if (!settings.existsAsFile())
+        return;
+
+    const juce::File saved(settings.loadFileAsString().trim());
+    if (saved.isDirectory())
+        setLibraryFolder(saved, false);
+}
+
+juce::StringArray FrankensteinAudioProcessor::getLibraryEntries() const
+{
+    const auto folder = getLibraryFolder();
+    if (!folder.isDirectory())
+        return {};
+
+    // One level deep, audio files only. A sort keeps the list stable between
+    // opens, which matters when you are picking by name.
+    juce::StringArray entries;
+    for (const auto& item : juce::RangedDirectoryIterator(folder, false, "*.wav;*.aif;*.aiff;*.flac;*.ogg",
+                                                          juce::File::findFiles))
+        entries.add(item.getFile().getFileName());
+
+    entries.sort(true);
+    return entries;
+}
+
+juce::File FrankensteinAudioProcessor::libraryEntryFile(const juce::String& name) const
+{
+    const auto folder = getLibraryFolder();
+    if (!folder.isDirectory() || name.isEmpty())
+        return {};
+    return folder.getChildFile(name);
+}
+
+bool FrankensteinAudioProcessor::loadLibraryEntry(int channel, const juce::String& name, juce::String& errorMessage)
+{
+    const auto file = libraryEntryFile(name);
+    if (!file.existsAsFile())
+    {
+        errorMessage = "That file is no longer in the library folder.";
+        return false;
+    }
+
+    return loadSample(channel, file, errorMessage);
+}
+
+juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::String& errorMessage)
+{
+    if (channel < 0 || channel >= channelCount)
+    {
+        errorMessage = "No track selected.";
+        return {};
+    }
+
+    // Writing into a subfolder named after the sample keeps the whole sample
+    // and its chops together, inside the folder the user chose.
+    const auto baseName = libraryEntryBaseName(channel);
+    if (baseName.isEmpty())
+    {
+        errorMessage = "Load a sample into this track first.";
+        return {};
+    }
+
+    const auto folder = getLibraryFolder();
+    if (!folder.isDirectory())
+    {
+        errorMessage = "Choose a library folder first.";
+        return {};
+    }
+
+    const auto target = folder.getChildFile(baseName);
+    if (!target.createDirectory())
+    {
+        errorMessage = "The chops folder could not be created.";
+        return {};
+    }
+
+    const juce::SpinLock::ScopedLockType lock(sampleLock);
+    auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
+    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
+    {
+        errorMessage = "Load a sample into this track first.";
+        return {};
+    }
+
+    const auto settings = getSampleSettings(channel);
+    const auto totalFrames = sample->audio.getNumSamples();
+    const auto regionStart = juce::jlimit(0, totalFrames - 1, settings.startFrame);
+    const auto regionEnd = juce::jlimit(regionStart + 1, totalFrames,
+                                        settings.endFrame > 0 ? settings.endFrame : totalFrames);
+    const auto regionLength = static_cast<float>(regionEnd - regionStart);
+    const auto sliceCount = juce::jmax(1, settings.slicePointCount - 1);
+
+    // 1. the whole sample, trimmed region and all.
+    {
+        const auto fullFile = target.getChildFile(baseName + ".wav");
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatWriter> writer(
+            wav.createWriterFor(new juce::FileOutputStream(fullFile), sample->sampleRate, 2, 24, {}, 0));
+        if (writer == nullptr)
+        {
+            errorMessage = "The sample could not be written.";
+            return {};
+        }
+
+        juce::AudioBuffer<float> region(2, regionEnd - regionStart);
+        region.copyFrom(0, 0, sample->audio, 0, regionStart, regionEnd - regionStart);
+        region.copyFrom(1, 0, sample->audio, 1, regionStart, regionEnd - regionStart);
+        writer->writeFromAudioSampleBuffer(region, 0, region.getNumSamples());
+        writer.reset();
+    }
+
+    // 2. one file per slice, cut at the slice points so each chop is a real
+    //    file that can go into any other DAW.
+    int written = 0;
+    for (int slice = 0; slice < sliceCount; ++slice)
+    {
+        const auto startFraction = settings.slicePoints[static_cast<size_t>(slice)];
+        const auto endFraction = settings.slicePoints[static_cast<size_t>(slice + 1)];
+        auto start = regionStart + juce::roundToInt(startFraction * regionLength);
+        auto end = regionStart + juce::roundToInt(endFraction * regionLength);
+        start = juce::jlimit(regionStart, regionEnd - 1, start);
+        end = juce::jlimit(start + 1, regionEnd, end);
+        if (end <= start)
+            continue;
+
+        const auto chopName = baseName + "_chop" + juce::String(slice + 1).paddedLeft('0', 2) + ".wav";
+        const auto chopFile = target.getChildFile(chopName);
+
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatWriter> writer(
+            wav.createWriterFor(new juce::FileOutputStream(chopFile), sample->sampleRate, 2, 24, {}, 0));
+        if (writer == nullptr)
+            continue;
+
+        juce::AudioBuffer<float> chop(2, end - start);
+        chop.copyFrom(0, 0, sample->audio, 0, start, end - start);
+        chop.copyFrom(1, 0, sample->audio, 1, start, end - start);
+        writer->writeFromAudioSampleBuffer(chop, 0, chop.getNumSamples());
+        writer.reset();
+        ++written;
+    }
+
+    errorMessage.clear();
+    return target.getFullPathName() + "|" + juce::String(written);
+}
+
+// A safe base name for the export folder: the sample's own name without its
+// extension, with anything that cannot go in a path replaced.
+juce::String FrankensteinAudioProcessor::libraryEntryBaseName(int channel) const
+{
+    auto name = getSamplePath(channel);
+    if (name.isEmpty())
+    {
+        const auto view = getSampleView(channel);
+        name = view.name;
+    }
+    if (name.isEmpty())
+        return {};
+
+    auto base = juce::File(name).getFileNameWithoutExtension();
+    if (base.isEmpty())
+        base = "sample";
+
+    return juce::File::createLegalFileName(base);
 }
 
 void FrankensteinAudioProcessor::buildEqualSlicePoints(SampleSettings& settings, int sliceCount)
