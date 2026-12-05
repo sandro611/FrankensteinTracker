@@ -32,6 +32,75 @@ juce::String parameterId(const juce::String& prefix, int index)
 }
 
 constexpr double linesPerQuarter = 4.0;
+
+// Base64 for the embedded sample data. The sample is stored inside the project
+// state so it survives the original file moving, being renamed or deleted. This
+// runs only when the Save Sample button is pressed, never during a normal host
+// save, which is what made the earlier automatic attempt block the host.
+juce::String toBase64(const void* data, size_t numBytes)
+{
+    const auto* bytes = static_cast<const juce::uint8*>(data);
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    juce::String out;
+    out.preallocateBytes(((numBytes + 2) / 3) * 4);
+
+    size_t i = 0;
+    while (i + 2 < numBytes)
+    {
+        const juce::uint32 triple = (static_cast<juce::uint32>(bytes[i]) << 16)
+                                  | (static_cast<juce::uint32>(bytes[i + 1]) << 8)
+                                  | static_cast<juce::uint32>(bytes[i + 2]);
+        out << alphabet[(triple >> 18) & 0x3f] << alphabet[(triple >> 12) & 0x3f]
+            << alphabet[(triple >> 6) & 0x3f] << alphabet[triple & 0x3f];
+        i += 3;
+    }
+
+    if (i < numBytes)
+    {
+        const auto remaining = numBytes - i;
+        juce::uint32 triple = static_cast<juce::uint32>(bytes[i]) << 16;
+        if (remaining == 2)
+            triple |= static_cast<juce::uint32>(bytes[i + 1]) << 8;
+
+        out << alphabet[(triple >> 18) & 0x3f] << alphabet[(triple >> 12) & 0x3f];
+        out << (remaining == 2 ? alphabet[(triple >> 6) & 0x3f] : '=') << '=';
+    }
+
+    return out;
+}
+
+std::vector<juce::uint8> fromBase64(const juce::String& text)
+{
+    std::vector<juce::uint8> out;
+    auto decode = [](juce::juce_wchar c) -> int
+    {
+        if (c >= 'A' && c <= 'Z') return static_cast<int>(c - 'A');
+        if (c >= 'a' && c <= 'z') return static_cast<int>(c - 'a') + 26;
+        if (c >= '0' && c <= '9') return static_cast<int>(c - '0') + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+
+    juce::uint32 buffer = 0;
+    int bits = 0;
+    for (int i = 0; i < text.length(); ++i)
+    {
+        const auto value = decode(text[i]);
+        if (value < 0)
+            continue;
+        buffer = (buffer << 6) | static_cast<juce::uint32>(value);
+        bits += 6;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            out.push_back(static_cast<juce::uint8>((buffer >> bits) & 0xff));
+        }
+    }
+    return out;
+}
 }
 
 FrankensteinAudioProcessor::FrankensteinAudioProcessor()
@@ -320,6 +389,92 @@ juce::String FrankensteinAudioProcessor::getSamplePath(int channel) const
         return {};
     const juce::SpinLock::ScopedLockType lock(sampleLock);
     return samplePaths[static_cast<size_t>(channel)];
+}
+
+juce::String FrankensteinAudioProcessor::encodeSampleAsBase64(int channel) const
+{
+    if (channel < 0 || channel >= channelCount)
+        return {};
+
+    const auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
+    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
+        return {};
+
+    const auto numFrames = sample->audio.getNumSamples();
+    const auto numChannels = sample->audio.getNumChannels();
+
+    std::vector<float> interleaved(static_cast<size_t>(numFrames) * 2, 0.0f);
+    for (int i = 0; i < numFrames; ++i)
+    {
+        interleaved[static_cast<size_t>(i) * 2] = sample->audio.getSample(0, i);
+        interleaved[static_cast<size_t>(i) * 2 + 1] = numChannels > 1 ? sample->audio.getSample(1, i)
+                                                                      : sample->audio.getSample(0, i);
+    }
+
+    return toBase64(interleaved.data(), interleaved.size() * sizeof(float));
+}
+
+bool FrankensteinAudioProcessor::decodeSampleFromBase64(int channel, const juce::String& encoded)
+{
+    if (channel < 0 || channel >= channelCount || encoded.isEmpty())
+        return false;
+
+    const auto bytes = fromBase64(encoded);
+    if (bytes.empty() || (bytes.size() % (2 * sizeof(float))) != 0)
+        return false;
+
+    const auto numFrames = static_cast<int>(bytes.size() / (2 * sizeof(float)));
+    if (numFrames <= 0)
+        return false;
+
+    auto sample = std::make_unique<Sample>();
+    sample->audio.setSize(2, numFrames, false, false, true);
+
+    // The bytes are read back with memcpy rather than a reinterpret_cast to
+    // float*, which would be a strict-aliasing violation and can be miscompiled
+    // under optimisation.
+    const auto* bytesIn = bytes.data();
+    for (int i = 0; i < numFrames; ++i)
+    {
+        float left = 0.0f;
+        float right = 0.0f;
+        const auto offset = static_cast<size_t>(i) * 2 * sizeof(float);
+        std::memcpy(&left, bytesIn + offset, sizeof(float));
+        std::memcpy(&right, bytesIn + offset + sizeof(float), sizeof(float));
+        sample->audio.setSample(0, i, left);
+        sample->audio.setSample(1, i, right);
+    }
+
+    sample->sampleRate = 44100.0;
+    sample->name = "embedded sample";
+
+    auto* samplePointer = sample.get();
+    {
+        const juce::SpinLock::ScopedLockType lock(sampleLock);
+        sampleStorage.push_back(std::move(sample));
+        currentSamples[static_cast<size_t>(channel)].store(samplePointer, std::memory_order_release);
+    }
+
+    sampleMissing[static_cast<size_t>(channel)].store(false, std::memory_order_relaxed);
+    return true;
+}
+
+void FrankensteinAudioProcessor::embedCurrentSample(int channel)
+{
+    if (channel < 0 || channel >= channelCount)
+        return;
+
+    auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
+    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
+    {
+        const juce::SpinLock::ScopedLockType lock(embeddedLocks[static_cast<size_t>(channel)]);
+        embeddedSamples[static_cast<size_t>(channel)].clear();
+        return;
+    }
+
+    const auto packed = encodeSampleAsBase64(channel);
+    const juce::SpinLock::ScopedLockType lock(embeddedLocks[static_cast<size_t>(channel)]);
+    embeddedSamples[static_cast<size_t>(channel)] = packed;
 }
 
 void FrankensteinAudioProcessor::buildEqualSlicePoints(SampleSettings& settings, int sliceCount)
@@ -1054,7 +1209,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
         track.setProperty("index", channel, nullptr);
         const auto savedPath = getSamplePath(channel);
         track.setProperty("path", savedPath, nullptr);
-        DBG("FT save path[" << channel << "] len=" << savedPath.length() << " [" << savedPath << "]");
         track.setProperty("startFrame", settings.startFrame, nullptr);
         track.setProperty("endFrame", settings.endFrame, nullptr);
         track.setProperty("gain", settings.gain, nullptr);
@@ -1071,6 +1225,16 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
         for (int i = 0; i < settings.slicePointCount; ++i)
             slicePoints << juce::String(settings.slicePoints[static_cast<size_t>(i)], 6) << ',';
         track.setProperty("slicePoints", slicePoints, nullptr);
+
+        // The packed sample audio, if the user has pressed SAVE SAMPLE for
+        // this track. Empty otherwise, and then nothing extra is written and
+        // the project behaves exactly as it did before.
+        {
+            const juce::SpinLock::ScopedLockType lock(embeddedLocks[static_cast<size_t>(channel)]);
+            const auto& packed = embeddedSamples[static_cast<size_t>(channel)];
+            if (packed.isNotEmpty())
+                track.setProperty("embeddedSample", packed, nullptr);
+        }
 
         tracker.addChild(track, -1, nullptr);
     }
@@ -1178,28 +1342,35 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        const auto pathProperty = track.getProperty("path");
-        const auto path = pathProperty.toString();
-        DBG("FT load path[" << channel << "] isString=" << (int) pathProperty.isString()
-            << " len=" << path.length() << " [" << path << "] exists="
-            << (int) juce::File(path).existsAsFile());
-
+        const auto path = track.getProperty("path").toString();
         if (path.isNotEmpty())
         {
             expectedSampleNames[static_cast<size_t>(channel)] = path;
             samplePaths[static_cast<size_t>(channel)] = path;
         }
 
-        // The saved settings go in first, whatever happens to the audio file.
-        // They describe the sample that was in the project, so they must
-        // survive even when the file behind them cannot be found - otherwise
-        // LOOP SLICE, the trim, the gain and the tune are all lost on a reopen
-        // and there is nothing to restore them from.
+        // The settings go in before anything is loaded, so LOOP SLICE, the
+        // trim, the gain and the tune survive even when no audio is found.
         setSampleSettings(channel, settings);
 
-        // The audio itself is a best-effort upgrade on top of those settings.
-        // loadSample(..., false) leaves the settings alone, so a project whose
-        // file has moved keeps its setup and simply reports the audio missing.
+        // A packed sample travels with the project, so it is preferred over
+        // the file path: the path may no longer resolve, and the audio is
+        // right here. Keep a copy so the next save passes it on, then unpack.
+        const auto packed = track.getProperty("embeddedSample").toString();
+        if (packed.isNotEmpty())
+        {
+            {
+                const juce::SpinLock::ScopedLockType lock(embeddedLocks[static_cast<size_t>(channel)]);
+                embeddedSamples[static_cast<size_t>(channel)] = packed;
+            }
+            decodeSampleFromBase64(channel, packed);
+            setSampleSettings(channel, settings);
+            continue;
+        }
+
+        // Otherwise the audio is a best-effort upgrade from the file, which
+        // leaves the settings alone and reports the audio missing when it
+        // cannot be opened.
         if (path.isNotEmpty())
         {
             const juce::File file(path);
@@ -1207,6 +1378,7 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             {
                 juce::String error;
                 loadSample(channel, file, error, false);
+                setSampleSettings(channel, settings);
             }
             else
             {
