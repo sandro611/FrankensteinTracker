@@ -95,6 +95,7 @@ juce::String FrankensteinAudioProcessor::commandName(int command)
         case CmdPan:       return "Pan";
         case CmdJump:      return "Jump";
         case CmdBreak:     return "Break";
+        case CmdStretch:   return "Stretch";
         default:           return "None";
     }
 }
@@ -526,6 +527,22 @@ void FrankensteinAudioProcessor::applyCommand(Voice& voice, const CommandCell& c
             voice.pan = static_cast<float>(juce::jlimit(0, 255, command.valueX * 16 + command.valueY)) / 255.0f;
             break;
 
+        case CmdStretch:
+            // Txy: x is how much longer the slice should last (00 = untouched),
+            // y the grain size. Grains are the source read in one window, so a
+            // smaller y smears less but needs more overlap to stay smooth.
+            if (command.valueX > 0)
+            {
+                voice.grainStretchRatio = 1.0 + static_cast<double>(command.valueX) / 8.0;
+                const auto grainSourceFrames = juce::jmax(64.0, static_cast<double>(voice.endSample - voice.startSample)
+                                                               * (static_cast<double>(juce::jmax(1, command.valueY)) / 64.0));
+                voice.grainLengthFrames = juce::jmin(grainSourceFrames,
+                                                     static_cast<double>(voice.endSample - voice.startSample));
+                voice.grainReadPosition = static_cast<double>(voice.startSample);
+                voice.grainPhase = 0.0;
+            }
+            break;
+
         default:
             break;
     }
@@ -608,6 +625,13 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         voice.settingsSlicePoints = settings.slicePoints;
         voice.settingsSlicePointCount = settings.slicePointCount;
         voice.publishReadout = false;
+
+        // Stretch is cleared per note and only set when a Txy arrives, so a
+        // stretched note does not leak into the next one on this track.
+        voice.grainReadPosition = static_cast<double>(start);
+        voice.grainStretchRatio = 1.0;
+        voice.grainLengthFrames = 0.0;
+        voice.grainPhase = 0.0;
 
         const auto semitoneOffset = static_cast<double>(cell.note - 60 + settings.tuneSemitones)
                                   + static_cast<double>(settings.tuneCents) / 100.0;
@@ -716,6 +740,62 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
 
         voice.position += advanceRate;
 
+        // Granular stretch: the read pointer walks the slice slower than the
+        // output plays, and grains are windowed with a Hann shape so the seams
+        // between them are inaudible. Overlap is half a grain, which is the
+        // usual trade between smoothness and cost.
+        if (voice.grainStretchRatio > 1.0 && voice.grainLengthFrames > 0.0)
+        {
+            const auto windowLength = voice.grainLengthFrames;
+            const auto hopLength = windowLength * 0.5;
+            const auto sliceStart = static_cast<double>(voice.startSample);
+            const auto sliceEnd = static_cast<double>(voice.endSample);
+            const auto sliceLength = juce::jmax(1.0, sliceEnd - sliceStart);
+
+            voice.grainPhase += 1.0;
+            if (voice.grainPhase >= hopLength)
+            {
+                voice.grainPhase -= hopLength;
+                voice.grainReadPosition += hopLength / voice.grainStretchRatio;
+                if (voice.grainReadPosition >= sliceEnd)
+                    voice.grainReadPosition -= sliceLength;
+                if (voice.grainReadPosition < sliceStart)
+                    voice.grainReadPosition = sliceStart;
+            }
+
+            // Two overlapping grains, each windowed by its own ramp.
+            auto grainLeft = 0.0f;
+            auto grainRight = 0.0f;
+            auto windowTotal = 0.0f;
+            for (int grain = 0; grain < 2; ++grain)
+            {
+                const auto offset = voice.grainReadPosition - (grain == 0 ? 0.0 : hopLength);
+                auto source = offset;
+                if (source < sliceStart)
+                    source += sliceLength;
+                if (source < sliceStart || source >= sliceEnd)
+                    continue;
+
+                const auto progress = juce::jlimit(0.0, 1.0, voice.grainPhase / juce::jmax(1.0, windowLength));
+                const auto window = 0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * progress);
+
+                const auto readIndex = juce::jlimit(voice.startSample, voice.endSample - 1, static_cast<int>(source));
+                const auto readNext = juce::jmin(readIndex + 1, voice.endSample - 1);
+                const auto readFraction = static_cast<float>(source - static_cast<double>(readIndex));
+
+                grainLeft += juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext)) * static_cast<float>(window);
+                grainRight += juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext)) * static_cast<float>(window);
+                windowTotal += static_cast<float>(window);
+            }
+
+            if (windowTotal > 0.0f)
+            {
+                // Replace the straight read with the grain mix for this sample.
+                inputLeft = grainLeft / windowTotal * gain;
+                inputRight = grainRight / windowTotal * gain;
+            }
+        }
+
         // Publish the playback readout for the waveform highlight. The frame is
         // mapped against the trim region through the slice points, so a
         // hand-dragged slice lights correctly rather than by equal division.
@@ -731,10 +811,10 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
                     playingSlice = i - 1;
             playingSlice = juce::jlimit(0, voice.settingsSlicePointCount - 2, playingSlice);
 
-            const auto sliceStart = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
-            const auto sliceEnd = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
-            const auto within = sliceEnd > sliceStart
-                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStart) / (sliceEnd - sliceStart))
+            const auto sliceStartPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice)];
+            const auto sliceEndPoint = voice.settingsSlicePoints[static_cast<size_t>(playingSlice + 1)];
+            const auto within = sliceEndPoint > sliceStartPoint
+                ? juce::jlimit(0.0f, 1.0f, (regionFraction - sliceStartPoint) / (sliceEndPoint - sliceStartPoint))
                 : 0.0f;
 
             voice.playingSliceOut = playingSlice;
