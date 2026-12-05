@@ -34,6 +34,7 @@ public:
         CmdPan,         // Pxx  stereo position
         CmdJump,        // Jxx  jump to order position xx
         CmdBreak,       // Fxx  break to the next pattern after row xx
+        CmdStretch,     // Txy  granular stretch: x amount, y grain size
         numCommands
     };
 
@@ -189,6 +190,15 @@ private:
         // Per-step output shaping.
         float stepGain = 1.0f;
         float pan = 0.5f;
+
+        // Granular stretch. The read pointer walks the slice more slowly than
+        // the output plays, and grains are windowed and overlapped to hide the
+        // seams. stretchRatio 1.0 means no stretch; grainFrames is how much
+        // source each grain reads.
+        double grainReadPosition = 0.0;
+        double grainStretchRatio = 1.0;
+        double grainLengthFrames = 0.0;
+        double grainPhase = 0.0;
 
         // Slice mapping for the playback readout, carried per voice so the
         // waveform highlight follows whichever voice is actually sounding.
