@@ -52,6 +52,11 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
 
 FrankensteinAudioProcessor::~FrankensteinAudioProcessor() = default;
 
+juce::AudioProcessorEditor* FrankensteinAudioProcessor::createEditor()
+{
+    return new FrankensteinAudioProcessorEditor(*this);
+}
+
 juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::createParameterLayout()
 {
     using namespace juce;
