@@ -1,29 +1,16 @@
 #include "Editor.h"
+#include "Shared.h"
 
 namespace
 {
-const auto background = juce::Colour::fromRGB(9, 10, 12);
-const auto panel = juce::Colour::fromRGB(15, 17, 20);
-const auto panelRaised = juce::Colour::fromRGB(22, 25, 29);
-const auto lineColour = juce::Colour::fromRGB(33, 38, 44);
-const auto textColour = juce::Colour::fromRGB(196, 204, 212);
-const auto dimText = juce::Colour::fromRGB(96, 106, 116);
-const auto accent = juce::Colour::fromRGB(126, 214, 178);
-const auto warnColour = juce::Colour::fromRGB(214, 168, 106);
-const auto commandColour = juce::Colour::fromRGB(176, 143, 208);
-
-const auto trackColours = std::array<juce::Colour, 8> {
-    juce::Colour::fromRGB(126, 214, 178), juce::Colour::fromRGB(122, 168, 208),
-    juce::Colour::fromRGB(208, 172, 122), juce::Colour::fromRGB(176, 152, 208),
-    juce::Colour::fromRGB(208, 138, 152), juce::Colour::fromRGB(122, 190, 188),
-    juce::Colour::fromRGB(206, 186, 132), juce::Colour::fromRGB(154, 172, 208)
-};
-
-juce::String parameterId(const juce::String& prefix, int index)
+// The six effects, as they appear in the command dropdown.
+juce::StringArray makeCommandNames()
 {
-    return prefix + juce::String(index + 1);
+    return { "---", "B Pitch Slide", "4 Vibrato", "0 Arpeggio",
+             "E Note Roll", "D Note Delay", "C Note Cut" };
 }
 
+//  Pattern and length names for the header dropdowns.
 juce::StringArray makePatternNames()
 {
     juce::StringArray names;
@@ -37,54 +24,29 @@ juce::StringArray makeLengthNames()
     return { "16 lines", "32 lines", "64 lines", "128 lines" };
 }
 
-// The command column: name plus the letter it is written as, so the grid and
-// the panel agree on what a cell shows.
-juce::StringArray makeCommandNames()
+//  "volume3", "mute5" and so on, matching the parameter ids in the processor.
+juce::String parameterId(const juce::String& prefix, int index)
 {
-    return { "---", "0 Arpeggio", "B Glide", "C Volume", "E Retrigger",
-             "4 Vibrato", "7 Tremolo", "9 Offset", "P Pan", "J Jump", "F Break",
-             "T Stretch" };
+    return prefix + juce::String(index + 1);
 }
 
-// One letter per command, matching the names above in order.
-char commandLetter(int command)
-{
-    switch (command)
-    {
-        case FrankensteinAudioProcessor::CmdArpeggio:  return '0';
-        case FrankensteinAudioProcessor::CmdGlide:     return 'B';
-        case FrankensteinAudioProcessor::CmdVolume:    return 'C';
-        case FrankensteinAudioProcessor::CmdRetrigger: return 'E';
-        case FrankensteinAudioProcessor::CmdVibrato:   return '4';
-        case FrankensteinAudioProcessor::CmdTremolo:   return '7';
-        case FrankensteinAudioProcessor::CmdOffset:    return '9';
-        case FrankensteinAudioProcessor::CmdPan:       return 'P';
-        case FrankensteinAudioProcessor::CmdJump:      return 'J';
-        case FrankensteinAudioProcessor::CmdBreak:     return 'F';
-        case FrankensteinAudioProcessor::CmdStretch:   return 'T';
-        default:                                       return '-';
-    }
-}
-
-juce::String hexByte(int value)
-{
-    return juce::String::toHexString(juce::jlimit(0, 255, value)).toUpperCase().paddedLeft('0', 2);
-}
-
+//  A command cell as it is written in the grid: the letter then two hex values.
 juce::String commandText(const FrankensteinAudioProcessor::CommandCell& cell)
 {
     if (cell.command == FrankensteinAudioProcessor::CmdNone)
         return "---";
 
-    return juce::String::charToString(commandLetter(cell.command))
+    return juce::String::charToString(FrankensteinAudioProcessor::commandLetter(cell.command))
          + hexByte(cell.valueX) + hexByte(cell.valueY);
 }
 
-juce::String formatSeconds(int frames, double sampleRate)
+//  Shared label styling, used all over the editor.
+void setupLabel(juce::Label& label, const juce::String& text)
 {
-    if (sampleRate <= 0.0)
-        return juce::String(frames) + " fr";
-    return juce::String(static_cast<double>(frames) / sampleRate, 3) + " s";
+    label.setText(text, juce::dontSendNotification);
+    label.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    label.setColour(juce::Label::textColourId, dimText);
+    label.setJustificationType(juce::Justification::centredLeft);
 }
 }
 
@@ -122,8 +84,8 @@ void TrackerGrid::setCommandInput(FrankensteinAudioProcessor::Command command, i
 {
     inputCommand.command = juce::jlimit(0, static_cast<int>(FrankensteinAudioProcessor::numCommands) - 1,
                                         static_cast<int>(command));
-    inputCommand.valueX = juce::jlimit(0, 255, valueX);
-    inputCommand.valueY = juce::jlimit(0, 255, valueY);
+    inputCommand.valueX = juce::jlimit(0, 15, valueX);
+    inputCommand.valueY = juce::jlimit(0, 15, valueY);
 }
 
 void TrackerGrid::applyCommandToSelectedLine()
@@ -896,12 +858,12 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     commandBox.setTooltip("The command written to the highlighted line");
     addAndMakeVisible(commandBox);
 
-    commandValueX.setRange(0.0, 255.0, 1.0);
+    commandValueX.setRange(0.0, 15.0, 1.0);
     commandValueX.setValue(0.0, juce::dontSendNotification);
     styleSlider(commandValueX);
     addAndMakeVisible(commandValueX);
 
-    commandValueY.setRange(0.0, 255.0, 1.0);
+    commandValueY.setRange(0.0, 15.0, 1.0);
     commandValueY.setValue(0.0, juce::dontSendNotification);
     styleSlider(commandValueY);
     addAndMakeVisible(commandValueY);
@@ -971,7 +933,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     saveChopsButton.setTooltip("Write the sample and one file per slice into the library folder");
 
     // The library panel: a folder button, a rescan, and the file list. It sits
-    // at the foot of the sample edit column, which is dead space.
+    // beside the waveform, which is why the waveform is a fixed width below.
     setupLabel(libraryLabel, "SAMPLE LIBRARY");
     libraryList.setColour(juce::ListBox::backgroundColourId, panel);
     libraryList.setColour(juce::ListBox::outlineColourId, lineColour);
@@ -1032,17 +994,12 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         juce::String labelY = "VALUE Y";
         switch (command)
         {
-            case FrankensteinAudioProcessor::CmdArpeggio:  labelX = "INTERVAL 1"; labelY = "INTERVAL 2"; break;
-            case FrankensteinAudioProcessor::CmdGlide:     labelX = "SPEED";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdVolume:    labelX = "LEVEL";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdRetrigger: labelX = "REPEATS";    labelY = "ROWS";       break;
-            case FrankensteinAudioProcessor::CmdVibrato:   labelX = "SPEED";      labelY = "DEPTH";      break;
-            case FrankensteinAudioProcessor::CmdTremolo:   labelX = "SPEED";      labelY = "DEPTH";      break;
-            case FrankensteinAudioProcessor::CmdOffset:    labelX = "START";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdPan:       labelX = "POSITION";   labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdStretch:   labelX = "AMOUNT";     labelY = "GRAIN";      break;
-            case FrankensteinAudioProcessor::CmdJump:      labelX = "ORDER";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdBreak:     labelX = "ROW";        labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdPitchSlide: labelX = "SPEED";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdVibrato:    labelX = "SPEED";      labelY = "DEPTH";      break;
+            case FrankensteinAudioProcessor::CmdArpeggio:   labelX = "INTERVAL 1"; labelY = "INTERVAL 2"; break;
+            case FrankensteinAudioProcessor::CmdRoll:       labelX = "REPEATS";    labelY = "ROWS";       break;
+            case FrankensteinAudioProcessor::CmdDelay:      labelX = "TICKS";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdCut:        labelX = "TICKS";      labelY = "(unused)";   break;
             default: break;
         }
         commandValueXLabel.setText(labelX, juce::dontSendNotification);
@@ -1220,7 +1177,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     };
     libraryList.setModel(libraryModel.get());
     refreshLibraryList();
-
     chopButton.onClick = [this]
     {
         const auto track = selectedTrackBox.getSelectedId() - 1;
@@ -1250,17 +1206,43 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     refreshSampleControls();
     refreshCommandPanel();
 
-    // The project state is restored by the host after the editor is created, so
-    // the slice count read above is the default. Re-read it once the message
-    // loop has settled, which is when the restore has landed.
-    juce::Timer::callAfterDelay(200, [safeThis = juce::Component::SafePointer<FrankensteinAudioProcessorEditor>(this)]
-    {
-        if (safeThis == nullptr)
-            return;
-        const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
-                                        safeThis->selectedTrackBox.getSelectedId() - 1);
-        safeThis->sliceBox.setSelectedId(safeThis->processor.getSliceCount(track), juce::dontSendNotification);
-    });
+    // When the host restores a project it does so after this editor exists, so
+    // every value read above is a default. The processor says when the state has
+    // landed, and the whole UI is re-read then. No timer, and nothing polls.
+    processor.onStateRestored = [this] { refreshEverythingFromProcessor(); };
+}
+
+// One place that re-reads the entire UI from the processor. Called when state
+// has been restored, so every control agrees with the project rather than
+// holding whatever it was constructed with.
+void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
+{
+    const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
+                                    selectedTrackBox.getSelectedId() - 1);
+
+    // Track selection and the sample row.
+    sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
+    waveform.setTrack(track);
+    refreshSampleControls();
+
+    // The pattern and length come from the parameter tree, which the host has
+    // just replaced, so the boxes follow it.
+    if (auto* patternParam = processor.parameters.getParameter("pattern"))
+        patternBox.setSelectedId(juce::roundToInt(patternParam->getValue() * (FrankensteinAudioProcessor::patternCount - 1)) + 1,
+                                 juce::dontSendNotification);
+    if (auto* lengthParam = processor.parameters.getParameter("length"))
+        lengthBox.setSelectedId(juce::roundToInt(lengthParam->getValue() * 3.0f) + 1,
+                                juce::dontSendNotification);
+
+    refreshClipButtons();
+    refreshCellSelection(grid.getSelectedLine(), grid.getSelectedTrack());
+    refreshCommandPanel();
+
+    // The library folder is stored outside the project, so it is read back too.
+    refreshLibraryList();
+
+    grid.repaint();
+    repaint();
 }
 
 void FrankensteinAudioProcessorEditor::commitCommand()
@@ -1371,11 +1353,6 @@ void FrankensteinAudioProcessorEditor::refreshSampleControls()
                            static_cast<juce::Component*>(&reverseSampleButton), static_cast<juce::Component*>(&clearTrimButton),
                            static_cast<juce::Component*>(&loopButton) })
         control->setEnabled(hasSample);
-
-    saveChopsButton.setEnabled(hasSample);
-
-    // Keep the slice box in step with whatever the processor now holds.
-    sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
 
     waveform.setTrack(track);
     waveform.repaint();
@@ -1527,20 +1504,17 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
     {
         switch (ch)
         {
-            case '1': return FrankensteinAudioProcessor::CmdArpeggio;
-            case '2': return FrankensteinAudioProcessor::CmdGlide;
-            case '3': return FrankensteinAudioProcessor::CmdVolume;
-            case '4': return FrankensteinAudioProcessor::CmdRetrigger;
-            case '5': return FrankensteinAudioProcessor::CmdVibrato;
-            case '6': return FrankensteinAudioProcessor::CmdTremolo;
-            case '7': return FrankensteinAudioProcessor::CmdOffset;
-            case '8': return FrankensteinAudioProcessor::CmdPan;
-            case '9': return FrankensteinAudioProcessor::CmdBreak;
+            case '1': return FrankensteinAudioProcessor::CmdPitchSlide;
+            case '2': return FrankensteinAudioProcessor::CmdVibrato;
+            case '3': return FrankensteinAudioProcessor::CmdArpeggio;
+            case '4': return FrankensteinAudioProcessor::CmdRoll;
+            case '5': return FrankensteinAudioProcessor::CmdDelay;
+            case '6': return FrankensteinAudioProcessor::CmdCut;
             default:  return -1;
         }
     };
 
-    if (character >= '1' && character <= '9')
+    if (character >= '1' && character <= '6')
     {
         const auto command = commandFromKey(character);
         if (command < 0)
@@ -1611,7 +1585,7 @@ void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(14.0f, 178.0f, width, 56.0f, 6.0f);   // track strips
     g.fillRoundedRectangle(14.0f, 240.0f, width, 34.0f, 6.0f);   // clip launcher
     g.fillRoundedRectangle(14.0f, 282.0f, width, 100.0f, 6.0f);  // command column
-    g.fillRoundedRectangle(14.0f, 390.0f, width, 108.0f, 6.0f);  // sample edit + library
+    g.fillRoundedRectangle(14.0f, 390.0f, width, 96.0f, 6.0f);   // sample edit
 
     g.setColour(accent);
     g.fillRoundedRectangle(22.0f, 20.0f, 3.0f, 26.0f, 1.5f);
@@ -1647,6 +1621,8 @@ void FrankensteinAudioProcessorEditor::resized()
     sliceLabel.setBounds(482, 122, 100, 12);
     sliceBox.setBounds(482, 138, 92, 28);
     chopButton.setBounds(582, 138, 124, 28);
+    // The library panel shares the sample row with the waveform, so the
+    // waveform takes a fixed span and the list sits to its right.
     waveform.setBounds(716, 126, juce::jmax(140, getWidth() - 738), 42);
 
     const auto viewportX = 20;
@@ -1710,16 +1686,16 @@ void FrankensteinAudioProcessorEditor::resized()
     reverseSampleButton.setBounds(722, 470, 104, 24);
     loopButton.setBounds(834, 470, 124, 24);
 
-    // The library panel sits in the right-hand column of the sample edit block,
-    // which is empty from x 900 rightwards. Nothing else is placed there, so it
-    // cannot overlap another control.
-    libraryLabel.setBounds(900, 398, 170, 13);
-    libraryFolderButton.setBounds(900, 414, 118, 24);
-    libraryRefreshButton.setBounds(1024, 414, 74, 24);
-    saveChopsButton.setBounds(1104, 414, 110, 24);
-    libraryList.setBounds(900, 444, juce::jmax(170, getWidth() - 926), 56);
+    // The library panel sits in the right-hand column beside the sample edit
+    // controls, which is empty from x 900 rightwards. Nothing else is placed
+    // there, so it cannot overlap another control.
+    libraryLabel.setBounds(900, 398, 160, 13);
+    libraryFolderButton.setBounds(900, 414, 110, 24);
+    libraryRefreshButton.setBounds(1016, 414, 70, 24);
+    saveChopsButton.setBounds(1092, 414, 110, 24);
+    libraryList.setBounds(900, 444, juce::jmax(160, getWidth() - 926), 50);
 
-    const auto gridTop = 510;
+    const auto gridTop = 502;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
     grid.setSize(viewportWidth, 31 + FrankensteinAudioProcessor::lineCount * 24);
     footerLabel.setBounds(left, getHeight() - 24, getWidth() - 44, 18);

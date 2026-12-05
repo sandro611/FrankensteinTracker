@@ -1,0 +1,6 @@
+build/
+.build/
+*.vst3
+*.user
+CMakeUserPresets.json
+.vs/

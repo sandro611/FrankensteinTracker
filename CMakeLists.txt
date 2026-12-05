@@ -1,53 +1,55 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(FrankensteinTracker VERSION 0.1.0 LANGUAGES C CXX)
+project(FrankensteinTracker2 VERSION 0.1.0)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
+#  Fetch JUCE if it is not already present. Pin the version so a build now and a
+#  build in six months produce the same plugin.
 include(FetchContent)
 FetchContent_Declare(
     JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG 9.0.6
-    GIT_SHALLOW TRUE
+    GIT_TAG        8.0.4
+    GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(JUCE)
 
-juce_add_plugin(FrankensteinTracker
-    COMPANY_NAME "Open Audio"
-    BUNDLE_ID "com.openaudio.frankensteintracker"
-    PLUGIN_MANUFACTURER_CODE FrkT
-    PLUGIN_CODE Fnk1
-    PRODUCT_NAME "FrankensteinTracker"
-    DESCRIPTION "Eight-track vertical sample tracker instrument"
-    FORMATS VST3
-    IS_SYNTH TRUE
-    NEEDS_MIDI_INPUT FALSE
-    NEEDS_MIDI_OUTPUT TRUE
-    COPY_PLUGIN_AFTER_BUILD FALSE
-    VST3_CATEGORIES Instrument Synth
-    VST3_AUTO_MANIFEST TRUE)
+juce_add_plugin(FrankensteinTracker2
+    COMPANY_NAME              "Open Audio"
+    IS_SYNTH                  TRUE
+    NEEDS_MIDI_OUTPUT         TRUE
+    NEEDS_MIDI_INPUT          FALSE
+    IS_MIDI_EFFECT            FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+    COPY_PLUGIN_AFTER_BUILD   FALSE
+    PLUGIN_MANUFACTURER_CODE  Oaud
+    PLUGIN_CODE               Ft2a
+    FORMATS                   VST3
+    PRODUCT_NAME              "FrankensteinTracker2"
+)
 
-target_sources(FrankensteinTracker PRIVATE
+juce_generate_juce_header(FrankensteinTracker2)
+
+target_sources(FrankensteinTracker2 PRIVATE
     Source/Processor.cpp
-    Source/Processor.h
     Source/Editor.cpp
-    Source/Editor.h)
+)
 
-target_compile_definitions(FrankensteinTracker PUBLIC
+target_compile_definitions(FrankensteinTracker2 PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0)
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+)
 
-target_link_libraries(FrankensteinTracker PRIVATE
+target_link_libraries(FrankensteinTracker2 PRIVATE
     juce::juce_audio_utils
     juce::juce_audio_processors
-    juce::juce_gui_extra
+    juce::juce_dsp
     PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags
-    juce::juce_recommended_warning_flags)
-
-juce_generate_juce_header(FrankensteinTracker)
+    juce::juce_recommended_warning_flags
+)

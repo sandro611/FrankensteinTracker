@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Processor.h"
+#include "Shared.h"
 #include <functional>
 
 class TrackerGrid final : public juce::Component, private juce::Timer
@@ -125,6 +126,7 @@ private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
     static void styleSlider(juce::Slider& slider, const juce::String& suffix = {});
+    static void styleLabel(juce::Label& label, const juce::String& text);
     static void styleCombo(juce::ComboBox& combo);
     void refreshSampleControls();
     void refreshClipButtons();
@@ -137,6 +139,7 @@ private:
     void loadLibraryEntryNamed(const juce::String& name);
     void exportChops();
 
+    void refreshEverythingFromProcessor();
     void refreshCommandPanel();
     void commitCommand();
 

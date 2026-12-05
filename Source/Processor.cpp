@@ -92,17 +92,27 @@ juce::String FrankensteinAudioProcessor::commandName(int command)
 {
     switch (command)
     {
-        case CmdArpeggio:  return "Arpeggio";
-        case CmdGlide:     return "Glide";
-        case CmdVolume:    return "Volume";
-        case CmdRetrigger: return "Retrigger";
-        case CmdVibrato:   return "Vibrato";
-        case CmdTremolo:   return "Tremolo";
-        case CmdOffset:    return "Offset";
-        case CmdPan:       return "Pan";
-        case CmdJump:      return "Jump";
-        case CmdBreak:     return "Break";
-        default:           return "None";
+        case CmdPitchSlide: return "Pitch Slide";
+        case CmdVibrato:    return "Vibrato";
+        case CmdArpeggio:   return "Arpeggio";
+        case CmdRoll:       return "Note Roll";
+        case CmdDelay:      return "Note Delay";
+        case CmdCut:        return "Note Cut";
+        default:            return "---";
+    }
+}
+
+char FrankensteinAudioProcessor::commandLetter(int command)
+{
+    switch (command)
+    {
+        case CmdPitchSlide: return 'B';
+        case CmdVibrato:    return '4';
+        case CmdArpeggio:   return '0';
+        case CmdRoll:       return 'E';
+        case CmdDelay:      return 'D';
+        case CmdCut:        return 'C';
+        default:            return '-';
     }
 }
 
@@ -439,26 +449,16 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         return {};
     }
 
-    // Everything needed is copied out under the lock and the lock is released
-    // before any file is written. Holding it across thirty-odd WAV writes would
-    // block the audio thread and cause a dropout during the export.
-    juce::AudioBuffer<float> audio;
-    double sampleRate = 44100.0;
-    SampleSettings settings;
+    const juce::SpinLock::ScopedLockType lock(sampleLock);
+    auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
+    if (sample == nullptr || sample->audio.getNumSamples() <= 0)
     {
-        const juce::SpinLock::ScopedLockType lock(sampleLock);
-        auto* sample = currentSamples[static_cast<size_t>(channel)].load(std::memory_order_acquire);
-        if (sample == nullptr || sample->audio.getNumSamples() <= 0)
-        {
-            errorMessage = "Load a sample into this track first.";
-            return {};
-        }
-        audio = sample->audio;
-        sampleRate = sample->sampleRate;
+        errorMessage = "Load a sample into this track first.";
+        return {};
     }
-    settings = getSampleSettings(channel);
 
-    const auto totalFrames = audio.getNumSamples();
+    const auto settings = getSampleSettings(channel);
+    const auto totalFrames = sample->audio.getNumSamples();
     const auto regionStart = juce::jlimit(0, totalFrames - 1, settings.startFrame);
     const auto regionEnd = juce::jlimit(regionStart + 1, totalFrames,
                                         settings.endFrame > 0 ? settings.endFrame : totalFrames);
@@ -470,7 +470,7 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         const auto fullFile = target.getChildFile(baseName + ".wav");
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::AudioFormatWriter> writer(
-            wav.createWriterFor(new juce::FileOutputStream(fullFile), sampleRate, 2, 24, {}, 0));
+            wav.createWriterFor(new juce::FileOutputStream(fullFile), sample->sampleRate, 2, 24, {}, 0));
         if (writer == nullptr)
         {
             errorMessage = "The sample could not be written.";
@@ -478,8 +478,8 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
         }
 
         juce::AudioBuffer<float> region(2, regionEnd - regionStart);
-        region.copyFrom(0, 0, audio, 0, regionStart, regionEnd - regionStart);
-        region.copyFrom(1, 0, audio, 1, regionStart, regionEnd - regionStart);
+        region.copyFrom(0, 0, sample->audio, 0, regionStart, regionEnd - regionStart);
+        region.copyFrom(1, 0, sample->audio, 1, regionStart, regionEnd - regionStart);
         writer->writeFromAudioSampleBuffer(region, 0, region.getNumSamples());
         writer.reset();
     }
@@ -503,13 +503,13 @@ juce::String FrankensteinAudioProcessor::exportCurrentSample(int channel, juce::
 
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::AudioFormatWriter> writer(
-            wav.createWriterFor(new juce::FileOutputStream(chopFile), sampleRate, 2, 24, {}, 0));
+            wav.createWriterFor(new juce::FileOutputStream(chopFile), sample->sampleRate, 2, 24, {}, 0));
         if (writer == nullptr)
             continue;
 
         juce::AudioBuffer<float> chop(2, end - start);
-        chop.copyFrom(0, 0, audio, 0, start, end - start);
-        chop.copyFrom(1, 0, audio, 1, start, end - start);
+        chop.copyFrom(0, 0, sample->audio, 0, start, end - start);
+        chop.copyFrom(1, 0, sample->audio, 1, start, end - start);
         writer->writeFromAudioSampleBuffer(chop, 0, chop.getNumSamples());
         writer.reset();
         ++written;
@@ -718,89 +718,79 @@ double FrankensteinAudioProcessor::ppqForLine(int line)
     return static_cast<double>(line) / linesPerQuarter;
 }
 
-void FrankensteinAudioProcessor::applyCommand(Voice& voice, const CommandCell& command, int note)
+void FrankensteinAudioProcessor::applyCommand(Voice& voice, const CommandCell& command)
 {
-    voice.retriggerRate = 0;
-    voice.retriggerRows = 0;
-    voice.arpX = 0;
-    voice.arpY = 0;
-    voice.arpPhase = 0;
+    //  Reset every effect field, so a command on one line cannot leak into the
+    //  next note on the track.
+    voice.startTick = 0;
+    voice.cutTick = -1;
     voice.glideTarget = 0.0;
     voice.glideSpeed = 0.0;
     voice.vibratoSpeed = 0;
     voice.vibratoDepth = 0;
-    voice.tremoloSpeed = 0;
-    voice.tremoloDepth = 0;
-    voice.stepGain = 1.0f;
-    voice.pan = 0.5f;
+    voice.arpX = 0;
+    voice.arpY = 0;
+    voice.arpPhase = 0;
+    voice.rollRate = 0;
+    voice.rollRows = 0;
+    voice.rollCount = 0;
+    voice.basePlaybackRate = voice.playbackRate;
 
     switch (command.command)
     {
-        case CmdRetrigger:
-            // Exy: y is how many rows the roll lasts, x how many repeats per
-            // row. A rate of 0 means no retrigger.
-            voice.retriggerRows = juce::jlimit(0, 15, command.valueY);
-            voice.retriggerRate = juce::jlimit(0, 15, command.valueX);
-            break;
-
-        case CmdArpeggio:
-            voice.arpX = juce::jlimit(0, 15, command.valueX);
-            voice.arpY = juce::jlimit(0, 15, command.valueY);
-            voice.basePlaybackRate = voice.playbackRate;
-            break;
-
-        case CmdGlide:
-            // Bxx: slide speed. The target is the next note played on this
-            // track, which the caller sets.
-            voice.glideSpeed = static_cast<double>(juce::jmax(1, command.valueX)) * 0.01;
+        case CmdPitchSlide:
+            //  Bxx: slide to the next note on this track. The speed is the step
+            //  per sample, scaled so a low value glides and a high one swoops.
+            voice.glideSpeed = static_cast<double>(juce::jmax(1, command.valueX)) * 0.00002;
             break;
 
         case CmdVibrato:
+            //  4xy: speed and depth. Depth 0 means off.
             voice.vibratoSpeed = juce::jlimit(0, 15, command.valueX);
             voice.vibratoDepth = juce::jlimit(0, 15, command.valueY);
             break;
 
-        case CmdTremolo:
-            voice.tremoloSpeed = juce::jlimit(0, 15, command.valueX);
-            voice.tremoloDepth = juce::jlimit(0, 15, command.valueY);
+        case CmdArpeggio:
+            //  0xy: cycle root, +x, +y semitones while the note sounds.
+            voice.arpX = juce::jlimit(0, 15, command.valueX);
+            voice.arpY = juce::jlimit(0, 15, command.valueY);
             break;
 
-        case CmdVolume:
-            voice.stepGain = static_cast<float>(juce::jlimit(0, 127, command.valueX * 8 + command.valueY)) / 127.0f;
+        case CmdRoll:
+            //  Exy: x repeats per row, for y rows.
+            voice.rollRate = juce::jlimit(0, 15, command.valueX);
+            voice.rollRows = juce::jlimit(0, 15, command.valueY);
+            voice.rollCount = voice.rollRate * voice.rollRows;
+            voice.rollStartFrame = voice.startSample;
             break;
 
-        case CmdPan:
-            voice.pan = static_cast<float>(juce::jlimit(0, 255, command.valueX * 16 + command.valueY)) / 255.0f;
+        case CmdDelay:
+            //  Dxx: hold the note silent for x ticks of this line.
+            voice.startTick = juce::jlimit(0, ticksPerLine - 1, command.valueX);
+            voice.cutTick = -1;
             break;
 
-        case CmdStretch:
-            // Txy: x is how much longer the slice should last (00 = untouched),
-            // y the grain size. Grains are the source read in one window, so a
-            // smaller y smears less but needs more overlap to stay smooth.
-            if (command.valueX > 0)
-            {
-                voice.grainStretchRatio = 1.0 + static_cast<double>(command.valueX) / 8.0;
-                const auto grainSourceFrames = juce::jmax(64.0, static_cast<double>(voice.endSample - voice.startSample)
-                                                               * (static_cast<double>(juce::jmax(1, command.valueY)) / 64.0));
-                voice.grainLengthFrames = juce::jmin(grainSourceFrames,
-                                                     static_cast<double>(voice.endSample - voice.startSample));
-                voice.grainReadPosition = static_cast<double>(voice.startSample);
-                voice.grainPhase = 0.0;
-            }
+        case CmdCut:
+            //  Cxx: stop the note x ticks into this line.
+            voice.cutTick = juce::jlimit(0, ticksPerLine - 1, command.valueX);
+            voice.startTick = 0;
             break;
 
         default:
             break;
     }
-
-    juce::ignoreUnused(note);
 }
 
-void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi)
+void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset,
+                                           juce::MidiBuffer& outputMidi, int framesUntilNextLine)
 {
     const auto patternIndex = getCurrentPattern();
     const auto length = getPatternLength();
     const auto line = ((absoluteLine % length) + length) % length;
+
+    //  How many samples one tick of this line lasts. Delay and cut are measured
+    //  in ticks, so this is what turns them into a timeline.
+    const auto framesPerTick = juce::jmax(1, framesUntilNextLine / ticksPerLine);
 
     {
         const juce::SpinLock::ScopedLockType lock(patternLock);
@@ -822,15 +812,19 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
             activeMidiNotes[trackIndex] = -1;
         }
 
-        // An effect belongs to the note that carries it. It is applied when
-        // that note starts, below - not pushed onto every voice already
-        // sounding on this track, which is what made one line's effect spread
-        // across every note on the track.
-
         if (cell.note < 0 || muted)
             continue;
 
-        outputMidi.addEvent(juce::MidiMessage::noteOn(channel + 1, cell.note, static_cast<juce::uint8>(cell.velocity)), sampleOffset);
+        //  The MIDI note fires at the delayed tick, so what you hear and what
+        //  the host records agree with the audio.
+        const auto delayTicks = cell.command.command == CmdDelay
+                                    ? juce::jlimit(0, ticksPerLine - 1, cell.command.valueX)
+                                    : 0;
+        const auto midiOffset = juce::jlimit(0, juce::jmax(0, framesUntilNextLine - 1),
+                                             sampleOffset + delayTicks * framesPerTick);
+
+        outputMidi.addEvent(juce::MidiMessage::noteOn(channel + 1, cell.note,
+                                                      static_cast<juce::uint8>(cell.velocity)), midiOffset);
         activeMidiNotes[trackIndex] = cell.note;
 
         auto* sample = currentSamples[trackIndex].load(std::memory_order_acquire);
@@ -843,7 +837,8 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         const auto slice = juce::jlimit(0, sliceCount - 1, cell.slice);
 
         const auto regionStart = juce::jlimit(0, totalFrames - 1, settings.startFrame);
-        const auto regionEnd = juce::jlimit(regionStart + 1, totalFrames, settings.endFrame > 0 ? settings.endFrame : totalFrames);
+        const auto regionEnd = juce::jlimit(regionStart + 1, totalFrames,
+                                            settings.endFrame > 0 ? settings.endFrame : totalFrames);
         const auto regionLength = static_cast<float>(regionEnd - regionStart);
 
         const auto sliceStartFraction = settings.slicePoints[static_cast<size_t>(slice)];
@@ -872,13 +867,6 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
         voice.settingsSlicePointCount = settings.slicePointCount;
         voice.publishReadout = false;
 
-        // Stretch is cleared per note and only set when a Txy arrives, so a
-        // stretched note does not leak into the next one on this track.
-        voice.grainReadPosition = static_cast<double>(start);
-        voice.grainStretchRatio = 1.0;
-        voice.grainLengthFrames = 0.0;
-        voice.grainPhase = 0.0;
-
         const auto semitoneOffset = static_cast<double>(cell.note - 60 + settings.tuneSemitones)
                                   + static_cast<double>(settings.tuneCents) / 100.0;
         const auto semitoneRatio = std::pow(2.0, semitoneOffset / 12.0);
@@ -889,8 +877,36 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
                                           : static_cast<double>(start);
         voice.sourceFinished = false;
 
-        // The line's command belongs to this note and is applied here.
-        applyCommand(voice, cell.command, cell.note);
+        //  The clock the effects read. Reset here so each line starts at zero.
+        voice.tick = 0;
+        voice.framesPerTick = framesPerTick;
+
+        //  Pitch slide targets the next note on this track, if there is one.
+        if (cell.command.command == CmdPitchSlide)
+        {
+            const auto nextNote = [&]
+            {
+                for (int look = 1; look <= length; ++look)
+                {
+                    const auto probe = ((line + look) % length);
+                    const auto probeCell = getCell(patternIndex, channel, probe);
+                    if (probeCell.note >= 0)
+                        return probeCell.note;
+                }
+                return -1;
+            }();
+
+            if (nextNote >= 0)
+            {
+                const auto targetOffset = static_cast<double>(nextNote - 60 + settings.tuneSemitones)
+                                        + static_cast<double>(settings.tuneCents) / 100.0;
+                voice.glideTarget = juce::jlimit(0.03125, 16.0,
+                                                 sample->sampleRate / preparedSampleRate
+                                                     * std::pow(2.0, targetOffset / 12.0));
+            }
+        }
+
+        applyCommand(voice, cell.command);
     }
 
     playingLine.store(line, std::memory_order_relaxed);
@@ -911,25 +927,43 @@ void FrankensteinAudioProcessor::stopVoices(juce::MidiBuffer& outputMidi)
     playingLine.store(-1, std::memory_order_relaxed);
 }
 
-void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, double hostSampleRate,
-                                             float& left, float& right)
+void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, float& left, float& right)
 {
     if (!voice.active || voice.sample == nullptr)
         return;
 
     const auto& audio = voice.sample->audio;
+
+    //  Advance the line clock first. Everything timed inside the row hangs off
+    //  this, so delay and cut are simply comparisons against it.
+    ++voice.tick;
+
+    const auto startTick = voice.startTick;
+    const auto cutTick = voice.cutTick;
+
+    //  A note held back by a delay is silent but still counts down.
+    if (voice.tick <= startTick)
+        return;
+
+    if (cutTick >= 0 && voice.tick >= cutTick)
+    {
+        voice.sourceFinished = true;
+        voice.active = false;
+        return;
+    }
+
     auto inputLeft = 0.0f;
     auto inputRight = 0.0f;
 
     if (!voice.sourceFinished && voice.position >= static_cast<double>(voice.startSample)
-        && voice.position < static_cast<double>(voice.endSample) && hostSampleRate > 0.0)
+        && voice.position < static_cast<double>(voice.endSample))
     {
         const auto index = juce::jlimit(voice.startSample, voice.endSample - 1,
                                         static_cast<int>(voice.position));
         const auto nextIndex = juce::jmin(index + 1, voice.endSample - 1);
         const auto frameFraction = static_cast<float>(voice.position - static_cast<double>(index));
 
-        // Trim fades, measured in frames from the trim points.
+        //  Trim fades.
         auto fade = 1.0f;
         const auto framesFromStart = static_cast<float>(index - voice.settingsStart);
         const auto framesToEnd = static_cast<float>(voice.settingsEnd - index);
@@ -938,24 +972,22 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         if (voice.settingsFadeOut > 0.0f && framesToEnd < voice.settingsFadeOut)
             fade *= juce::jlimit(0.0f, 1.0f, framesToEnd / voice.settingsFadeOut);
 
-        // Tremolo: volume modulation. Speed sets the rate, depth how far it
-        // swings. Applied as a multiplier around unity.
-        auto tremolo = 1.0f;
-        if (voice.tremoloSpeed > 0 && voice.tremoloDepth > 0)
-        {
-            const auto rate = static_cast<double>(voice.tremoloSpeed) * 2.0;
-            const auto swing = static_cast<float>(voice.tremoloDepth) / 15.0f;
-            tremolo = 1.0f - swing * 0.5f
-                    + swing * 0.5f * static_cast<float>(std::sin(voice.modulationPhase * rate));
-        }
-
-        const auto gain = voice.velocity * trackGain * voice.settingsGain * fade * voice.stepGain * tremolo;
+        const auto gain = voice.velocity * trackGain * voice.settingsGain * fade;
         inputLeft = juce::jmap(frameFraction, audio.getSample(0, index), audio.getSample(0, nextIndex)) * gain;
         inputRight = juce::jmap(frameFraction, audio.getSample(1, index), audio.getSample(1, nextIndex)) * gain;
 
-        // Vibrato: pitch modulation, folded into the rate the read head moves
-        // at, so it bends the note rather than re-reading the sample.
+        //  Pitch slide: walk towards the target rate.
+        if (voice.glideSpeed > 0.0 && voice.glideTarget > 0.0)
+        {
+            if (voice.playbackRate < voice.glideTarget)
+                voice.playbackRate = juce::jmin(voice.glideTarget, voice.playbackRate + voice.glideSpeed);
+            else if (voice.playbackRate > voice.glideTarget)
+                voice.playbackRate = juce::jmax(voice.glideTarget, voice.playbackRate - voice.glideSpeed);
+        }
+
         auto advanceRate = voice.playbackRate;
+
+        //  Vibrato: pitch modulation folded into the read rate.
         if (voice.vibratoSpeed > 0 && voice.vibratoDepth > 0)
         {
             const auto rate = static_cast<double>(voice.vibratoSpeed) * 2.0;
@@ -963,17 +995,7 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
             advanceRate *= 1.0 + depth * std::sin(voice.modulationPhase * rate);
         }
 
-        // Glide: slide towards the target rate over the row.
-        if (voice.glideSpeed > 0.0 && voice.glideTarget > 0.0)
-        {
-            if (voice.playbackRate < voice.glideTarget)
-                voice.playbackRate = juce::jmin(voice.glideTarget, voice.playbackRate + voice.glideSpeed);
-            else if (voice.playbackRate > voice.glideTarget)
-                voice.playbackRate = juce::jmax(voice.glideTarget, voice.playbackRate - voice.glideSpeed);
-            advanceRate = voice.playbackRate;
-        }
-
-        // Arpeggio: step the rate through two intervals on this line.
+        //  Arpeggio: step through root, +x, +y while the note sounds.
         if (voice.arpX > 0 || voice.arpY > 0)
         {
             const auto phase = voice.arpPhase % 3;
@@ -982,68 +1004,11 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
             ++voice.arpPhase;
         }
 
-        voice.modulationPhase += 1.0 / juce::jmax(1.0, hostSampleRate);
+        voice.modulationPhase += 1.0 / juce::jmax(1.0, preparedSampleRate);
 
         voice.position += advanceRate;
 
-        // Granular stretch: the read pointer walks the slice slower than the
-        // output plays, and grains are windowed with a Hann shape so the seams
-        // between them are inaudible. Overlap is half a grain, which is the
-        // usual trade between smoothness and cost.
-        if (voice.grainStretchRatio > 1.0 && voice.grainLengthFrames > 0.0)
-        {
-            const auto windowLength = voice.grainLengthFrames;
-            const auto hopLength = windowLength * 0.5;
-            const auto sliceStart = static_cast<double>(voice.startSample);
-            const auto sliceEnd = static_cast<double>(voice.endSample);
-            const auto sliceLength = juce::jmax(1.0, sliceEnd - sliceStart);
-
-            voice.grainPhase += 1.0;
-            if (voice.grainPhase >= hopLength)
-            {
-                voice.grainPhase -= hopLength;
-                voice.grainReadPosition += hopLength / voice.grainStretchRatio;
-                if (voice.grainReadPosition >= sliceEnd)
-                    voice.grainReadPosition -= sliceLength;
-                if (voice.grainReadPosition < sliceStart)
-                    voice.grainReadPosition = sliceStart;
-            }
-
-            auto grainLeft = 0.0f;
-            auto grainRight = 0.0f;
-            auto windowTotal = 0.0f;
-            for (int grain = 0; grain < 2; ++grain)
-            {
-                const auto offset = voice.grainReadPosition - (grain == 0 ? 0.0 : hopLength);
-                auto source = offset;
-                if (source < sliceStart)
-                    source += sliceLength;
-                if (source < sliceStart || source >= sliceEnd)
-                    continue;
-
-                const auto progress = juce::jlimit(0.0, 1.0, voice.grainPhase / juce::jmax(1.0, windowLength));
-                const auto window = 0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * progress);
-
-                const auto readIndex = juce::jlimit(voice.startSample, voice.endSample - 1, static_cast<int>(source));
-                const auto readNext = juce::jmin(readIndex + 1, voice.endSample - 1);
-                const auto readFraction = static_cast<float>(source - static_cast<double>(readIndex));
-
-                grainLeft += juce::jmap(readFraction, audio.getSample(0, readIndex), audio.getSample(0, readNext)) * static_cast<float>(window);
-                grainRight += juce::jmap(readFraction, audio.getSample(1, readIndex), audio.getSample(1, readNext)) * static_cast<float>(window);
-                windowTotal += static_cast<float>(window);
-            }
-
-            if (windowTotal > 0.0f)
-            {
-                // Replace the straight read with the grain mix for this sample.
-                inputLeft = grainLeft / windowTotal * gain;
-                inputRight = grainRight / windowTotal * gain;
-            }
-        }
-
-        // Publish the playback readout for the waveform highlight. The frame is
-        // mapped against the trim region through the slice points, so a
-        // hand-dragged slice lights correctly rather than by equal division.
+        //  Publish the playback readout for the waveform highlight.
         if (voice.settingsSlicePointCount > 1)
         {
             const auto regionLength = static_cast<float>(juce::jmax(1, voice.settingsEnd - voice.settingsStart));
@@ -1070,12 +1035,12 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         if (voice.position < static_cast<double>(voice.startSample)
             || voice.position >= static_cast<double>(voice.endSample))
         {
-            // Retrigger: restart the note from where it began, for as many
-            // repeats as the command asked for, then stop repeating.
-            if (voice.retriggerRate > 0 && voice.retriggerCount > 0)
+            //  Roll: restart the note while repeats remain, then fall back to
+            //  looping the slice or stopping.
+            if (voice.rollRate > 0 && voice.rollCount > 0)
             {
-                --voice.retriggerCount;
-                voice.position = static_cast<double>(voice.retriggerStartFrame);
+                --voice.rollCount;
+                voice.position = static_cast<double>(voice.rollStartFrame);
             }
             else if (voice.settingsLoop)
             {
@@ -1092,15 +1057,7 @@ void FrankensteinAudioProcessor::renderVoice(Voice& voice, float trackGain, doub
         voice.sourceFinished = true;
     }
 
-    // Panning: constant-power spread across the two outputs.
-    if (voice.pan != 0.5f)
-    {
-        const auto angle = voice.pan * juce::MathConstants<float>::halfPi;
-        inputLeft *= std::cos(angle);
-        inputRight *= std::sin(angle);
-    }
-
-    if (voice.sourceFinished && !voice.settingsLoop && voice.retriggerCount <= 0)
+    if (voice.sourceFinished && !voice.settingsLoop && voice.rollCount <= 0)
         voice.active = false;
 
     left += inputLeft;
@@ -1188,7 +1145,7 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
             for (int channel = 0; channel < channelCount; ++channel)
                 for (auto& voice : voices[static_cast<size_t>(channel)])
                 {
-                    renderVoice(voice, trackGains[static_cast<size_t>(channel)], preparedSampleRate, mixedLeft, mixedRight);
+                    renderVoice(voice, trackGains[static_cast<size_t>(channel)], mixedLeft, mixedRight);
 
                     // The voice published what it is sounding; lift it into the
                     // per-track readout the waveform view reads.
@@ -1211,7 +1168,7 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
         if (nextBoundary < sampleCount)
         {
-            beginLine(nextLine, sampleIndex, generatedMidi);
+            beginLine(nextLine, sampleIndex, generatedMidi, nextBoundary - sampleIndex > 0 ? nextBoundary - sampleIndex : sampleCount - sampleIndex);
             lastAbsoluteLine = nextLine;
             ++nextLine;
         }
@@ -1425,6 +1382,13 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             }
         }
     }
+
+    // The state is in. Tell the editor, which re-reads every control through
+    // one path. This is what makes the UI agree with the project: before, the
+    // editor read its values at construction, before the host had restored
+    // anything, and never looked again.
+    if (onStateRestored)
+        onStateRestored();
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
