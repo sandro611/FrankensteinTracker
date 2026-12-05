@@ -573,15 +573,10 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, j
             activeMidiNotes[trackIndex] = -1;
         }
 
-        for (auto& voice : voices[trackIndex])
-        {
-            if (!voice.active)
-                continue;
-            for (int slot = 0; slot < effectSlots; ++slot)
-                setVoiceEffect(voice, slot, cell.effects[static_cast<size_t>(slot)].effect,
-                               cell.effects[static_cast<size_t>(slot)].amount,
-                               cell.effects[static_cast<size_t>(slot)].params);
-        }
+        // An effect belongs to the note that carries it. It is applied when
+        // that note starts, below - not pushed onto every voice already
+        // sounding on this track, which is what made one line's effect spread
+        // across every note on the track.
 
         if (cell.note < 0 || muted)
             continue;
@@ -1209,7 +1204,21 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                 }
             }
 
-            setSampleSettings(channel, savedSettings[index]);
+            // Applied last, and explicitly: loadSample rebuilds parts of the
+            // settings block, so the saved values must land after everything
+            // that touches them. This is what kept Loop Slices coming back on.
+            auto restored = savedSettings[index];
+            restored.loopSlices = savedSettings[index].loopSlices;
+            restored.startFrame = savedSettings[index].startFrame;
+            restored.endFrame = savedSettings[index].endFrame;
+            restored.gain = savedSettings[index].gain;
+            restored.fadeInFrames = savedSettings[index].fadeInFrames;
+            restored.fadeOutFrames = savedSettings[index].fadeOutFrames;
+            restored.reverse = savedSettings[index].reverse;
+            restored.normalize = savedSettings[index].normalize;
+            restored.tuneSemitones = savedSettings[index].tuneSemitones;
+            restored.tuneCents = savedSettings[index].tuneCents;
+            setSampleSettings(channel, restored);
         }
     }
 }
