@@ -44,6 +44,8 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
     {
         currentSamples[static_cast<size_t>(channel)].store(nullptr, std::memory_order_relaxed);
         sliceCounts[static_cast<size_t>(channel)].store(16, std::memory_order_relaxed);
+        sampleMissing[static_cast<size_t>(channel)].store(false, std::memory_order_relaxed);
+        expectedSampleNames[static_cast<size_t>(channel)].clear();
     }
     for (auto& settings : sampleSettings)
         buildEqualSlicePoints(settings, 16);
@@ -245,6 +247,9 @@ bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file,
         currentSamples[static_cast<size_t>(channel)].store(samplePointer, std::memory_order_release);
     }
 
+    sampleMissing[static_cast<size_t>(channel)].store(false, std::memory_order_relaxed);
+    expectedSampleNames[static_cast<size_t>(channel)].clear();
+
     // A fresh load resets the trim, fades and slice layout for the new file.
     // Restoring saved state supplies its own settings instead, so this is
     // skipped - otherwise the load wipes them and the sample comes back bare.
@@ -292,6 +297,21 @@ int FrankensteinAudioProcessor::getPlayingSlice(int channel) const
     if (channel < 0 || channel >= channelCount)
         return -1;
     return playingSlices[static_cast<size_t>(channel)].load(std::memory_order_relaxed);
+}
+
+bool FrankensteinAudioProcessor::isSampleMissing(int channel) const
+{
+    if (channel < 0 || channel >= channelCount)
+        return false;
+    return sampleMissing[static_cast<size_t>(channel)].load(std::memory_order_relaxed);
+}
+
+juce::String FrankensteinAudioProcessor::getExpectedSampleName(int channel) const
+{
+    if (channel < 0 || channel >= channelCount)
+        return {};
+    const auto& full = expectedSampleNames[static_cast<size_t>(channel)];
+    return full.isNotEmpty() ? juce::File(full).getFileName() : juce::String();
 }
 
 juce::String FrankensteinAudioProcessor::getSamplePath(int channel) const
@@ -1156,10 +1176,23 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.slicePoints[0] = 0.0f;
         settings.slicePoints[static_cast<size_t>(settings.slicePointCount - 1)] = 1.0f;
 
-        // Load the file first without letting the loader reset anything, then
-        // apply the saved settings on top. The other order let the load wipe
-        // them, which is why the sample came back bare and LOOP SLICE reset.
+        // The saved settings go in first, whatever happens to the audio file.
+        // They describe the sample that was in the project, so they must
+        // survive even when the file behind them cannot be found - otherwise
+        // LOOP SLICE, the trim, the gain and the tune are all lost on a reopen
+        // and there is nothing to restore them from.
         const auto path = track.getProperty("path").toString();
+        if (path.isNotEmpty())
+        {
+            expectedSampleNames[static_cast<size_t>(channel)] = path;
+            samplePaths[static_cast<size_t>(channel)] = path;
+        }
+
+        setSampleSettings(channel, settings);
+
+        // The audio itself is a best-effort upgrade on top of those settings.
+        // loadSample(..., false) leaves the settings alone, so a project whose
+        // file has moved keeps its setup and simply reports the audio missing.
         if (path.isNotEmpty())
         {
             const juce::File file(path);
@@ -1168,9 +1201,11 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
                 juce::String error;
                 loadSample(channel, file, error, false);
             }
+            else
+            {
+                sampleMissing[static_cast<size_t>(channel)].store(true, std::memory_order_relaxed);
+            }
         }
-
-        setSampleSettings(channel, settings);
     }
 }
 
