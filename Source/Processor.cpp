@@ -300,7 +300,9 @@ juce::String FrankensteinAudioProcessor::encodeSampleAsBase64(int channel) const
     if (sample == nullptr || sample->audio.getNumSamples() <= 0)
         return {};
 
-    juce::MemoryBlock compressed;
+    // MemoryOutputStream is a juce::OutputStream, which is what the writer
+    // needs. A MemoryBlock is not one, so the bytes are lifted out afterwards.
+    juce::MemoryOutputStream compressed;
 
     // FLAC is lossless, so the sample that comes back is bit-for-bit what went
     // in. It is also already compiled into the plugin, so nothing new is needed.
@@ -314,10 +316,11 @@ juce::String FrankensteinAudioProcessor::encodeSampleAsBase64(int channel) const
             writer->writeFromAudioSampleBuffer(sample->audio, 0, sample->audio.getNumSamples());
     }
 
-    if (compressed.getSize() == 0)
+    if (compressed.getDataSize() == 0)
         return {};
 
-    return compressed.toBase64Encoding();
+    juce::MemoryBlock block(compressed.getData(), compressed.getDataSize());
+    return block.toBase64Encoding();
 }
 
 bool FrankensteinAudioProcessor::decodeSampleFromBase64(int channel, const juce::String& encoded)
@@ -1123,8 +1126,6 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
     // DIAGNOSTIC: dump exactly what is being saved so the structure can be
     // inspected. Temporary - remove once the restore is understood.
     {
-        // Written next to the project rather than into a temp folder, so it is
-        // easy to find after a save in Bitwig.
         const auto dumpFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
                                   .getChildFile("FrankensteinTracker")
                                   .getChildFile("FrankensteinTracker-state.xml");
