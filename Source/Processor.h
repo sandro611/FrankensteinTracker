@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <vector>
 
@@ -256,7 +257,8 @@ private:
     std::array<std::atomic<int>, channelCount> playingSlices {};
     std::array<std::atomic<float>, channelCount> playingPositions {};
 
-    bool formatsRegistered = false;
+    void ensureFormatsRegistered();
+    std::once_flag formatsOnce;
     double preparedSampleRate = 44100.0;
     double internalPpq = 0.0;
     int lastAbsoluteLine = -1;

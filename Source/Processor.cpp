@@ -60,6 +60,11 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
 
 FrankensteinAudioProcessor::~FrankensteinAudioProcessor() = default;
 
+void FrankensteinAudioProcessor::ensureFormatsRegistered()
+{
+    std::call_once(formatsOnce, [this] { formatManager.registerBasicFormats(); });
+}
+
 juce::AudioProcessorEditor* FrankensteinAudioProcessor::createEditor()
 {
     return new FrankensteinAudioProcessorEditor(*this);
@@ -135,13 +140,9 @@ void FrankensteinAudioProcessor::prepareToPlay(double sampleRate, int)
     lastPatternLength = 0;
     playingLine.store(-1, std::memory_order_relaxed);
 
-    // The audio format readers are registered here rather than in the
-    // constructor: doing it at construction made the host's plugin load slow.
-    if (!formatsRegistered)
-    {
-        formatManager.registerBasicFormats();
-        formatsRegistered = true;
-    }
+    // Registered lazily rather than in the constructor (that made the host's
+    // plugin load slow), but never later than the first time a file is read.
+    ensureFormatsRegistered();
 
     for (auto& trackVoices : voices)
         for (auto& voice : trackVoices)
@@ -225,6 +226,9 @@ bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file,
         return false;
     }
 
+    // Hosts usually restore state BEFORE prepareToPlay, so the readers cannot
+    // be left for prepareToPlay to register or a restored sample never loads.
+    ensureFormatsRegistered();
     std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
     if (reader == nullptr)
     {
@@ -1430,6 +1434,14 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinationData)
 {
     auto state = parameters.copyState();
+
+    // replaceState() leaves the restored TrackerData inside the live tree, so
+    // copyState() carries the OLD one back out. Drop any before adding the
+    // fresh one, or every save after the first reload writes stale data first.
+    for (auto old = state.getChildWithName("TrackerData"); old.isValid();
+         old = state.getChildWithName("TrackerData"))
+        state.removeChild(old, nullptr);
+
     juce::ValueTree tracker("TrackerData");
 
     // Only cells that actually hold something are written, each with its own
@@ -1513,10 +1525,21 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     // while the cells below still loaded.
     auto parameterState = state.hasType("FRANKENSTEIN") ? state
                                                         : state.getChildWithName("FRANKENSTEIN");
-    if (parameterState.isValid())
-        parameters.replaceState(parameterState);
-
     auto tracker = state.getChildWithName("TrackerData");
+    if (!tracker.isValid() && parameterState.isValid())
+        tracker = parameterState.getChildWithName("TrackerData");
+
+    if (parameterState.isValid())
+    {
+        // Hand the parameters over without the tracker data, so it does not
+        // stay inside the live tree and get written back out stale.
+        auto parametersOnly = parameterState.createCopy();
+        for (auto old = parametersOnly.getChildWithName("TrackerData"); old.isValid();
+             old = parametersOnly.getChildWithName("TrackerData"))
+            parametersOnly.removeChild(old, nullptr);
+        parameters.replaceState(parametersOnly);
+    }
+
     if (!tracker.isValid())
         return;
 

@@ -112,7 +112,7 @@ class FrankensteinAudioProcessorEditor final : public juce::AudioProcessorEditor
 {
 public:
     explicit FrankensteinAudioProcessorEditor(FrankensteinAudioProcessor& processor);
-    ~FrankensteinAudioProcessorEditor() override = default;
+    ~FrankensteinAudioProcessorEditor() override;
 
     void paint(juce::Graphics& graphics) override;
     void resized() override;

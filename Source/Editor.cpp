@@ -1134,21 +1134,37 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 
     patternBox.onChange = [this]
     {
+        if (updatingFromModel)
+            return;
+
         grid.repaint();
         refreshClipButtons();
         refreshCellSelection(grid.getSelectedLine(), grid.getSelectedTrack());
     };
     lengthBox.onChange = [this]
     {
+        if (updatingFromModel)
+            return;
+
         grid.repaint();
         refreshCellSelection(grid.getSelectedLine(), grid.getSelectedTrack());
     };
     selectedTrackBox.onChange = [this]
     {
+        if (updatingFromModel)
+            return;
+
         const auto track = selectedTrackBox.getSelectedId() - 1;
         grid.setSelectedTrack(track);
         waveform.setTrack(track);
+
+        // The slice box follows the newly selected track. Wrapped in the flag so
+        // this is not mistaken for the user choosing a slice count - that path
+        // is what flattened a restored count to 1.
+        updatingFromModel = true;
         sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
+        updatingFromModel = false;
+
         grid.setNoteInput(noteInputBox.getSelectedId() - 1, static_cast<int>(velocitySlider.getValue()), sliceBox.getSelectedId() - 1);
         refreshCellSelection(grid.getSelectedLine(), track);
         refreshSampleControls();
@@ -1224,6 +1240,13 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     processor.onStateRestored = [this] { refreshEverythingFromProcessor(); };
 }
 
+FrankensteinAudioProcessorEditor::~FrankensteinAudioProcessorEditor()
+{
+    // The processor outlives the window. Leaving this set would call into a
+    // destroyed editor the next time the host restores state.
+    processor.onStateRestored = nullptr;
+}
+
 // One place that re-reads the entire UI from the processor. Called when state
 // has been restored, so every control agrees with the project rather than
 // holding whatever it was constructed with.
@@ -1232,11 +1255,14 @@ void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
     const auto track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1,
                                     selectedTrackBox.getSelectedId() - 1);
 
-    // Track selection and the sample row. The flag stops the box's own change
-    // handler writing these values back as if the user had chosen them.
+    // One flag around the whole refresh. Every control set here fires its own
+    // change handler, and each of those writes its value back to the processor
+    // as though the user had chosen it. Setting the flag for the whole body
+    // means no individual update can be forgotten - which is what happened
+    // before, one control at a time.
     updatingFromModel = true;
+
     sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
-    updatingFromModel = false;
     waveform.setTrack(track);
     refreshSampleControls();
 
@@ -1255,6 +1281,8 @@ void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
 
     // The library folder is stored outside the project, so it is read back too.
     refreshLibraryList();
+
+    updatingFromModel = false;
 
     grid.repaint();
     repaint();
