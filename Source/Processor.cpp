@@ -125,7 +125,7 @@ juce::String FrankensteinAudioProcessor::commandName(int command)
         case CmdReverse:       return "Reverse";
         case CmdStretch:       return "Time Stretch";
         case CmdStretchWindow: return "Stretch Window";
-        case CmdLevel:         return "Track Level";
+        case CmdLevel:         return "Note Level";
         default:               return "---";
     }
 }

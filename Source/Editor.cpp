@@ -11,7 +11,7 @@ juce::StringArray makeCommandNames()
              "E Note Roll", "D Note Delay", "C Note Cut / Off",
              "1 Slide Up", "2 Slide Down", "7 Tremolo", "A Volume Slide",
              "8 Pan", "9 Sample Offset", "R Retrigger", "F Reverse",
-             "S TIME STRETCH", "W Stretch Window", "L Track Level" };
+             "S TIME STRETCH", "W Stretch Window", "L Note Level" };
 }
 
 //  Pattern and length names for the header dropdowns.

@@ -438,6 +438,49 @@ static void testStretchSwitchIsClickFree()
     CHECK(std::isfinite(biggest), "non-finite");
 }
 
+static void testEffectsDoNotLeakToNextNote()
+{
+    //  Short non-looping noise burst. Stretched it rings for seconds; plain it ends in 0.2 s.
+    auto burst = makeNoise(0.2);
+    auto n = makeNote(burst, 0.0, false);
+    {
+        Rig rig;
+        rig.row(true, n, ft::kStretch, 4, 0, 0.0, false, 1);        // S40 = 16x on note 1
+        rig.row(true, n, 0, 0, 0, 0.0, false, 6);                   // note 2: no command
+        const size_t from = static_cast<size_t>(rig.framesPerLine) + 12000;
+        const double tail = rms(rig.out, from, rig.out.size());
+        std::printf("note after an S40 note, level in its last rows: %.5f\n", tail);
+        CHECK(tail < 1e-3, "stretch leaked into the next note (%.5f)", tail);
+    }
+    {
+        Rig rig;                                                    // reverse / level / pan must not carry either
+        rig.row(true, n, ft::kLevel, 2, 0, 0.0, false, 1);          // L20: quiet
+        rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+        const size_t second = static_cast<size_t>(rig.framesPerLine);
+        const double quiet = rms(rig.out, 100, 2000);
+        const double normal = rms(rig.out, second + 100, second + 2000);
+        std::printf("level: first note %.4f, second note %.4f\n", quiet, normal);
+        CHECK(normal > quiet * 3.0, "level leaked into the next note");
+    }
+    {
+        Rig rig;
+        rig.row(true, n, ft::kStretch, 4, 0, 0.0, false, 1);
+        rig.track.reset();                                          // transport stop
+        rig.out.clear();
+        rig.row(true, n, 0, 0, 0, 0.0, false, 6);
+        const double tail = rms(rig.out, 12000, rig.out.size());
+        CHECK(tail < 1e-3, "stretch survived a transport stop (%.5f)", tail);
+    }
+    {
+        //  Changing the command on the same note replaces the effect.
+        Rig rig;
+        rig.row(true, n, ft::kStretch, 4, 0, 0.0, false, 1);
+        rig.row(true, n, ft::kVibrato, 4, 4, 0.0, false, 6);
+        const double tail = rms(rig.out, static_cast<size_t>(rig.framesPerLine) + 12000, rig.out.size());
+        CHECK(tail < 1e-3, "old stretch still applied after the command changed (%.5f)", tail);
+    }
+}
+
 static void testGlide()
 {
     const auto sine = makeSine(220.0, 3.0);
@@ -484,6 +527,7 @@ int main()
     testStretchThroughRowCommand();
     testStretchSwitchIsClickFree();
     testGlide();
+    testEffectsDoNotLeakToNextNote();
     testCpuCost();
 
     if (failures == 0)

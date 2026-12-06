@@ -12,11 +12,14 @@
 //    tracker channel.
 //  * Time inside a line is measured in 6 TICKS. Tick effects (arpeggio, slides,
 //    retrigger, delay, cut) run on ticks; roll and the LFOs run per sample.
-//  * Some commands are PER ROW (vibrato, tremolo, arpeggio, slides, retrigger)
-//    and stop on the next row; their pitch/volume results stay.
-//  * Some are PERSISTENT per track (stretch, stretch window, reverse, level,
-//    pan) and stay until changed.
-//  * A command on a row WITHOUT a note acts on the note that is still playing.
+//  * EVERY effect belongs to the note it is written next to. Nothing is
+//    remembered by the track: a new note always starts clean (no stretch, not
+//    reversed, full level, centred), then takes only the command on its own row.
+//  * Some effects are PER ROW (vibrato, tremolo, arpeggio, slides, retrigger)
+//    and stop on the next row; the pitch/volume they moved stays with the note.
+//  * Stretch, reverse, level and pan stay with their note until it ends.
+//  * A command on a row WITHOUT a note acts on the note that is still playing,
+//    and ends with that note.
 //
 //  Time stretching is Paul's Extreme Sound Stretch: take a window of the
 //  sample, keep the magnitudes of its spectrum, throw the phases away, resynth
@@ -56,7 +59,7 @@ enum CommandId
     kReverse,         // 14 F xy  00 forward, anything else backwards
     kStretch,         // 15 S xy  time stretch. 00 off, FF freeze, else 2^(xy/20)
     kStretchWindow,   // 16 W x   stretch window size 0 (46ms) .. 4 (740ms)
-    kLevel,           // 17 L xy  track level, FF = full
+    kLevel,           // 17 L xy  note level, FF = full
     kNumCommands
 };
 
@@ -397,12 +400,14 @@ struct NoteParams
     int slicePointCount = 2;
 };
 
+//  The settings the NEXT note will start with. Rebuilt from scratch for every
+//  note, so nothing carries over from one note to the next.
 struct TrackState
 {
     int stretch = 0;          // S: 0 off, 1..254 amount, 255 freeze
     int window = 3;           // W: 0..4
     bool reverse = false;     // F
-    float level = 1.0f;       // L / A
+    float level = 1.0f;       // L
     float panL = 1.0f, panR = 1.0f;
 
     void setPan(float pan)    // -1 .. +1, equal power, centre = unity
@@ -443,6 +448,10 @@ public:
         releasing = false;
         relGain = 1.0f;
         relStep = 0.0f;
+
+        level = ts.level;
+        panL = ts.panL;
+        panR = ts.panR;
 
         srRatio = p.src.sampleRate / std::max(1.0, p.hostSampleRate);
         pitch = p.pitchSemis;
@@ -498,6 +507,15 @@ public:
     {
         backwards = r;
         st.setReverse(r);
+    }
+
+    void setLevel(float v) { level = std::clamp(v, 0.0f, 1.0f); }
+    void addLevel(float delta) { level = std::clamp(level + delta, 0.0f, 1.0f); }
+
+    void setPan(float left, float right)
+    {
+        panL = left;
+        panR = right;
     }
 
     void setStretch(int value, int window, bool immediate)
@@ -630,7 +648,7 @@ public:
         }
     }
 
-    void render(float level, float panL, float panR, float& outL, float& outR)
+    void render(float trackGain, float& outL, float& outR)
     {
         if (!active || !started)
             return;
@@ -701,7 +719,7 @@ public:
         const float outLeft = dl * (1.0f - wS) + sl * wS;
         const float outRight = dr * (1.0f - wS) + sr * wS;
 
-        const float g = np.velocity * level * np.gain * retrigGain * trem * relG;
+        const float g = np.velocity * trackGain * level * np.gain * retrigGain * trem * relG;
         outL += outLeft * g * panL;
         outR += outRight * g * panR;
 
@@ -824,6 +842,7 @@ private:
 
     int stretchValue = 0, windowIndex = 3;
     float wS = 0.0f, wTarget = 0.0f;
+    float level = 1.0f, panL = 1.0f, panR = 1.0f;
 
     int arpX = 0, arpY = 0, vibSpeed = 0, vibDepth = 0, tremSpeed = 0, tremDepth = 0;
     double slidePerTick = 0.0, glideTarget = 0.0, glideStep = 0.0, vibPhase = 0.0, tremPhase = 0.0;
@@ -861,6 +880,7 @@ public:
             v.st.stop();
         }
         volumeSlide = 0.0f;
+        ts = TrackState();
     }
 
     void cutCurrent()
@@ -875,6 +895,11 @@ public:
         const int v = (x << 4) | y;
         current().beginRow();
         volumeSlide = 0.0f;
+
+        //  A new note starts from a clean slate. This is what keeps one note's
+        //  effect from leaking into the next one.
+        if (hasNote)
+            ts = TrackState();
 
         switch (command)
         {
@@ -903,12 +928,17 @@ public:
         if (!voice.active)
             return;
 
+        //  On a line with no note the command changes the note that is sounding.
         if (!hasNote)
         {
-            if (command == kStretch)
-                voice.setStretch(ts.stretch, ts.window, false);
-            else if (command == kReverse)
-                voice.setReverse(ts.reverse);
+            switch (command)
+            {
+                case kStretch:       voice.setStretch(ts.stretch, ts.window, false); break;
+                case kReverse:       voice.setReverse(ts.reverse); break;
+                case kLevel:         voice.setLevel(ts.level); break;
+                case kPan:           voice.setPan(ts.panL, ts.panR); break;
+                default: break;
+            }
         }
 
         if (command == kVolumeSlide)
@@ -921,14 +951,13 @@ public:
     {
         current().tick(t);
         if (t > 0 && volumeSlide != 0.0f)
-            ts.level = std::clamp(ts.level + volumeSlide, 0.0f, 1.0f);
+            current().addLevel(volumeSlide);
     }
 
     void render(float trackGain, float& l, float& r)
     {
-        const float level = trackGain * ts.level;
         for (auto& v : voices)
-            v.render(level, ts.panL, ts.panR, l, r);
+            v.render(trackGain, l, r);
     }
 
     Voice& current() { return voices[static_cast<size_t>(index)]; }

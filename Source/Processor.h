@@ -45,10 +45,10 @@ public:
         CmdPan,          // 8xy  00 left, 80 centre, FF right
         CmdSampleOffset, // 9xy  start xy/256 of the way into the slice
         CmdRetrigger,    // Rxy  restart the note every x ticks, y fades each hit
-        CmdReverse,      // Fxy  00 forward, anything else backwards (stays on the track)
-        CmdStretch,      // Sxy  time stretch: 00 off, FF freeze, else 2^(xy/20) (stays on the track)
-        CmdStretchWindow,// Wx   stretch window 0 (46 ms) to 4 (740 ms) (stays on the track)
-        CmdLevel,        // Lxy  track level, FF full (stays on the track)
+        CmdReverse,      // Fxy  00 forward, anything else backwards (stays with the note)
+        CmdStretch,      // Sxy  time stretch: 00 off, FF freeze, else 2^(xy/20) (stays with the note)
+        CmdStretchWindow,// Wx   stretch window 0 (46 ms) to 4 (740 ms) (stays with the note)
+        CmdLevel,        // Lxy  note level, FF full (stays with the note)
         numCommands
     };
 

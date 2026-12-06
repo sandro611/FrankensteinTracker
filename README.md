@@ -17,13 +17,17 @@ tracker channel. A command on a line **without a note** acts on the note that
 is still sounding, so you can put slides, stretch or a cut on empty lines.
 `C00` on an empty line is a note-off.
 
-Per-line effects stop on the next line (their pitch and volume results stay).
-**Track** effects stay on the track until you change them.
+**Every effect belongs to the note it is written next to.** The track remembers
+nothing: each new note starts clean (no stretch, forwards, full level, centred)
+and takes only the command on its own line. Per-line effects (vibrato, slides,
+arpeggio...) stop on the next line, though the pitch or volume they moved stays
+with that note. Stretch, reverse, level and pan stay with their note until it
+ends.
 
-| Letter | Effect | Values | Lasts |
+| Letter | Effect | Values | Lasts (until) |
 |---|---|---|---|
-| `S` | **Time stretch** (Paulstretch) | `xy` = amount: `00` off, `FF` freeze, otherwise `2^(xy/20)`. `14`=2×, `28`=4×, `3C`=8×, `50`=16×, `78`=64× | track |
-| `W` | Stretch window size | `x` 0 (46 ms, punchy) to 4 (740 ms, smooth) | track |
+| `S` | **Time stretch** (Paulstretch) | `xy` = amount: `00` off, `FF` freeze, otherwise `2^(xy/20)`. `14`=2×, `28`=4×, `3C`=8×, `50`=16×, `78`=64× | note |
+| `W` | Stretch window size | `x` 0 (46 ms, punchy) to 4 (740 ms, smooth) | note |
 | `0` | Arpeggio | root, `+x`, `+y` semitones, stepping each tick | line |
 | `1` | Slide up | `xy`/32 semitones per tick | line |
 | `2` | Slide down | `xy`/32 semitones per tick | line |
@@ -31,14 +35,14 @@ Per-line effects stop on the next line (their pitch and volume results stay).
 | `4` | Vibrato | `x` speed, `y` depth | line |
 | `7` | Tremolo | `x` speed, `y` depth | line |
 | `A` | Volume slide | `x` up, `y` down, per tick | line |
-| `L` | Track level | `00`–`FF` | track |
-| `8` | Pan | `00` left, `80` centre, `FF` right | track |
+| `L` | Note level | `00`–`FF` | note |
+| `8` | Pan | `00` left, `80` centre, `FF` right | note |
 | `9` | Sample offset | start `xy`/256 of the way into the slice | note |
 | `R` | Retrigger | restart every `x` ticks, `y` fades each hit | line |
 | `E` | Note roll | `x` repeats per line, for `y` lines | `y` lines |
 | `D` | Note delay | `x` ticks (0–5) | note |
 | `C` | Note cut / off | `x` ticks (0–5) | line |
-| `F` | Reverse | `00` forward, anything else backwards | track |
+| `F` | Reverse | `00` forward, anything else backwards | note |
 
 ### Time stretching
 
@@ -48,8 +52,8 @@ windows are put back together while the read position moves through the slice
 `xy`-times more slowly than the output. Pitch is unchanged, and the result
 turns into a smooth, evolving texture rather than a slowed-down copy.
 
-- Put `S28` on a line with a note to stretch that note and every later note on
-  the track, until an `S00`.
+- Put `S28` on a line with a note to stretch that note. The next note starts
+  unstretched. `S00` on an empty line turns the stretch off for the sounding note.
 - With **LOOP SLICE** on, the stretched sound runs until the next note or a
   cut. With it off, the slice stretches once and ends.
 - `SFF` freezes the sound at its current spot, a held drone of that moment.
