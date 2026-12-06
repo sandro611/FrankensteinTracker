@@ -15,6 +15,10 @@ public:
     void toggleCommandOnSelectedLine();
     void copyPatternToPattern(int fromPattern, int toPattern);
 
+    //  Ctrl+C / Ctrl+V: the whole selected cell (note, velocity, slice and effect).
+    bool copySelectedCell();
+    bool pasteToSelectedCell();
+
     void setSelectedTrack(int track);
     void setSelectedLine(int line);
     int getSelectedTrack() const { return selectedTrack; }

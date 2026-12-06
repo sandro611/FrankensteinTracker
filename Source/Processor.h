@@ -124,6 +124,11 @@ public:
     juce::AudioProcessorValueTreeState parameters;
 
     Cell getCell(int pattern, int channel, int line) const;
+    //  Note clipboard for the grid (Ctrl+C / Ctrl+V). It lives here rather than in
+    //  the editor so it survives closing and reopening the plugin window. Not saved.
+    Cell clipboardCell {};
+    bool hasClipboardCell = false;
+
     void setCell(int pattern, int channel, int line, Cell cell);
     void clearCurrentPattern();
     int getCurrentPattern() const;

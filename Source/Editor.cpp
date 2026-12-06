@@ -137,6 +137,34 @@ void TrackerGrid::toggleCommandOnSelectedLine()
         onCellSelected(selectedLine, selectedTrack);
 }
 
+bool TrackerGrid::copySelectedCell()
+{
+    if (selectedLine < 0 || selectedTrack < 0)
+        return false;
+
+    processor.clipboardCell = processor.getCell(processor.getCurrentPattern(), selectedTrack, selectedLine);
+    processor.hasClipboardCell = true;
+    return true;
+}
+
+bool TrackerGrid::pasteToSelectedCell()
+{
+    if (!processor.hasClipboardCell || selectedLine < 0 || selectedTrack < 0)
+        return false;
+
+    auto cell = processor.clipboardCell;
+
+    // The slice number means "slice n of this track's sample", so keep it inside
+    // what the destination track actually has.
+    cell.slice = juce::jlimit(0, juce::jmax(0, processor.getSliceCount(selectedTrack) - 1), cell.slice);
+
+    processor.setCell(processor.getCurrentPattern(), selectedTrack, selectedLine, cell);
+    repaint();
+    if (onCellSelected)
+        onCellSelected(selectedLine, selectedTrack);
+    return true;
+}
+
 void TrackerGrid::copyPatternToPattern(int fromPattern, int toPattern)
 {
     if (fromPattern == toPattern)
@@ -359,6 +387,10 @@ void TrackerGrid::mouseDown(const juce::MouseEvent& event)
     selectedLine = line;
     if (track >= 0)
         selectTrack(track);
+
+    // Clicking a cell hands keyboard focus to the editor, which owns the shortcuts.
+    if (auto* editor = findParentComponentOfClass<juce::AudioProcessorEditor>())
+        editor->grabKeyboardFocus();
 
     repaint();
     if (onCellSelected)
@@ -1655,6 +1687,18 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
     const auto code = key.getKeyCode();
     const auto character = key.getTextCharacter();
+
+    // Ctrl+C copies the selected cell (note, velocity, slice and effect);
+    // Ctrl+V pastes it onto the selected line. Cmd works the same on a Mac.
+    if ((key.getModifiers().isCtrlDown() || key.getModifiers().isCommandDown())
+        && !key.getModifiers().isAltDown())
+    {
+        if (code == 'C' || code == 'c')
+            return grid.copySelectedCell();
+
+        if (code == 'V' || code == 'v')
+            return grid.pasteToSelectedCell();
+    }
 
     // Number keys pick a command and write it to the highlighted line, in the
     // order the command list is built in.
