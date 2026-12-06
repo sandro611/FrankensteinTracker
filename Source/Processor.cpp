@@ -238,6 +238,10 @@ void FrankensteinAudioProcessor::setCell(int pattern, int channel, int line, Cel
     cell.command.command = juce::jlimit(0, numCommands - 1, cell.command.command);
     cell.command.valueX = juce::jlimit(0, 255, cell.command.valueX);
     cell.command.valueY = juce::jlimit(0, 255, cell.command.valueY);
+    cell.command.extra1 = juce::jlimit(-127, 127, cell.command.extra1);
+    cell.command.extra2 = juce::jlimit(-127, 127, cell.command.extra2);
+    cell.command.extra3 = juce::jlimit(-127, 127, cell.command.extra3);
+    cell.command.extra4 = juce::jlimit(-127, 127, cell.command.extra4);
 
     const juce::SpinLock::ScopedLockType lock(patternLock);
     patternBank[static_cast<size_t>(pattern)][static_cast<size_t>(channel)][static_cast<size_t>(line)] = cell;
@@ -666,7 +670,9 @@ juce::String FrankensteinAudioProcessor::savePatternToFile(const juce::String& n
                     lines.add("cell=" + juce::String(p) + "," + juce::String(t) + "," + juce::String(l)
                               + "," + juce::String(cell.note) + "," + juce::String(cell.velocity)
                               + "," + juce::String(cell.slice) + "," + juce::String(cell.command.command)
-                              + "," + juce::String(cell.command.valueX) + "," + juce::String(cell.command.valueY));
+                              + "," + juce::String(cell.command.valueX) + "," + juce::String(cell.command.valueY)
+                              + "," + juce::String(cell.command.extra1) + "," + juce::String(cell.command.extra2)
+                              + "," + juce::String(cell.command.extra3) + "," + juce::String(cell.command.extra4));
                 }
     }
 
@@ -756,6 +762,13 @@ bool FrankensteinAudioProcessor::loadPatternFromFile(const juce::File& file, juc
             cell.command.command = juce::jlimit(0, numCommands - 1, f[6].getIntValue());
             cell.command.valueX = f[7].getIntValue();
             cell.command.valueY = f[8].getIntValue();
+            if (f.size() >= 13)
+            {
+                cell.command.extra1 = juce::jlimit(-127, 127, f[9].getIntValue());
+                cell.command.extra2 = juce::jlimit(-127, 127, f[10].getIntValue());
+                cell.command.extra3 = juce::jlimit(-127, 127, f[11].getIntValue());
+                cell.command.extra4 = juce::jlimit(-127, 127, f[12].getIntValue());
+            }
             patternBank[static_cast<size_t>(p)][static_cast<size_t>(t)][static_cast<size_t>(l)] = cell;
         }
     }
@@ -1129,7 +1142,13 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
         if (cell.note >= 0 && !hasNote)
             engine.cutCurrent();
 
-        engine.processRow(hasNote, params, command, x, y, framesPerLine, glideTarget, hasGlide);
+        ft::CommandExtras extras;
+        extras.e1 = cell.command.extra1;
+        extras.e2 = cell.command.extra2;
+        extras.e3 = cell.command.extra3;
+        extras.e4 = cell.command.extra4;
+
+        engine.processRow(hasNote, params, command, x, y, extras, framesPerLine, glideTarget, hasGlide);
         engine.tick(0);
     }
 
@@ -1327,7 +1346,11 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
                             << ':' << cell.note << ':' << cell.velocity << ':' << cell.slice
                             << ':' << cell.command.command
                             << ':' << cell.command.valueX
-                            << ':' << cell.command.valueY;
+                            << ':' << cell.command.valueY
+                            << ':' << cell.command.extra1
+                            << ':' << cell.command.extra2
+                            << ':' << cell.command.extra3
+                            << ':' << cell.command.extra4;
                     encoded << ',';
                     ++written;
                 }
@@ -1438,6 +1461,13 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
             cell.command.command = juce::jlimit(0, numCommands - 1, fields[6].getIntValue());
             cell.command.valueX = fields[7].getIntValue();
             cell.command.valueY = fields[8].getIntValue();
+            if (fields.size() >= 13)
+            {
+                cell.command.extra1 = juce::jlimit(-127, 127, fields[9].getIntValue());
+                cell.command.extra2 = juce::jlimit(-127, 127, fields[10].getIntValue());
+                cell.command.extra3 = juce::jlimit(-127, 127, fields[11].getIntValue());
+                cell.command.extra4 = juce::jlimit(-127, 127, fields[12].getIntValue());
+            }
             patternBank[static_cast<size_t>(pattern)][static_cast<size_t>(track)][static_cast<size_t>(line)] = cell;
         }
     }

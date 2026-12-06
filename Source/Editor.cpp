@@ -43,7 +43,8 @@ juce::String commandText(const FrankensteinAudioProcessor::CommandCell& cell)
     //  Letter, then one hex digit each for X and Y: S28, 4F3, C02.
     return juce::String::charToString(FrankensteinAudioProcessor::commandLetter(cell.command))
          + juce::String::toHexString(juce::jlimit(0, 15, cell.valueX)).toUpperCase()
-         + juce::String::toHexString(juce::jlimit(0, 15, cell.valueY)).toUpperCase();
+         + juce::String::toHexString(juce::jlimit(0, 15, cell.valueY)).toUpperCase()
+         + ((cell.extra1 | cell.extra2 | cell.extra3 | cell.extra4) != 0 ? "+" : "");
 }
 
 //  Shared label styling, used all over the editor.
@@ -86,12 +87,17 @@ void TrackerGrid::setNoteInput(int note, int velocity, int slice)
     inputSlice = juce::jlimit(0, 31, slice);
 }
 
-void TrackerGrid::setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY)
+void TrackerGrid::setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY,
+                                  int extra1, int extra2, int extra3, int extra4)
 {
     inputCommand.command = juce::jlimit(0, static_cast<int>(FrankensteinAudioProcessor::numCommands) - 1,
                                         static_cast<int>(command));
     inputCommand.valueX = juce::jlimit(0, 15, valueX);
     inputCommand.valueY = juce::jlimit(0, 15, valueY);
+    inputCommand.extra1 = juce::jlimit(-127, 127, extra1);
+    inputCommand.extra2 = juce::jlimit(-127, 127, extra2);
+    inputCommand.extra3 = juce::jlimit(-127, 127, extra3);
+    inputCommand.extra4 = juce::jlimit(-127, 127, extra4);
 }
 
 void TrackerGrid::applyCommandToSelectedLine()
@@ -159,6 +165,20 @@ bool TrackerGrid::pasteToSelectedCell()
     cell.slice = juce::jlimit(0, juce::jmax(0, processor.getSliceCount(selectedTrack) - 1), cell.slice);
 
     processor.setCell(processor.getCurrentPattern(), selectedTrack, selectedLine, cell);
+    repaint();
+    if (onCellSelected)
+        onCellSelected(selectedLine, selectedTrack);
+    return true;
+}
+
+bool TrackerGrid::deleteSelectedCell()
+{
+    if (selectedLine < 0 || selectedTrack < 0)
+        return false;
+
+    // The effect belongs to its note, so the whole cell goes: note, velocity,
+    // slice and command.
+    processor.setCell(processor.getCurrentPattern(), selectedTrack, selectedLine, {});
     repaint();
     if (onCellSelected)
         onCellSelected(selectedLine, selectedTrack);
@@ -814,7 +834,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setupLabel(fadeOutLabel, "FADE OUT");
     setupLabel(gainLabel, "GAIN");
     setupLabel(tuneLabel, "TUNE");
-    setupLabel(hotkeyLabel, "COMMANDS   E retrigger   4 vibrato   7 tremolo   0 arpeggio   B glide   9 offset   P pan   T stretch");
+    setupLabel(hotkeyLabel, "KEYS   1-9 quick effects (1 glide 2 vibrato 3 arp 4 roll 5 delay 6 cut 7 stretch 8 retrigger 9 reverse)   Enter write   Del delete note   Ctrl+C / Ctrl+V copy / paste");
     setupLabel(footerLabel, "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: slice    SHIFT + WHEEL: transpose    RIGHT CLICK: clear cell");
 
     runButton.setClickingTogglesState(true);
@@ -905,6 +925,16 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     commandValueY.setValue(0.0, juce::dontSendNotification);
     styleSlider(commandValueY);
     addAndMakeVisible(commandValueY);
+
+    for (size_t i = 0; i < commandExtra.size(); ++i)
+    {
+        commandExtra[i].setRange(0.0, 100.0, 1.0);
+        commandExtra[i].setValue(0.0, juce::dontSendNotification);
+        styleSlider(commandExtra[i]);
+        addChildComponent(commandExtra[i]);
+        setupLabel(commandExtraLabel[i], "");
+        addChildComponent(commandExtraLabel[i]);
+    }
 
     velocitySlider.setRange(1.0, 127.0, 1.0);
     velocitySlider.setValue(100.0, juce::dontSendNotification);
@@ -1054,14 +1084,31 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
             case FrankensteinAudioProcessor::CmdLevel:       labelX = "LEVEL HI";    labelY = "LEVEL LO";    break;
             default: break;
         }
+        // The stretch amount is a number, so say what it comes to.
+        if (command == FrankensteinAudioProcessor::CmdStretch)
+        {
+            const auto amount = (static_cast<int>(commandValueX.getValue()) << 4) | static_cast<int>(commandValueY.getValue());
+            labelX = amount == 0 ? juce::String("STRETCH OFF")
+                   : amount >= 255 ? juce::String("STRETCH FREEZE")
+                                   : "STRETCH " + juce::String(std::pow(2.0, amount / 20.0), amount < 40 ? 2 : 1) + "x";
+            labelY = "(coarse x, fine y)";
+        }
+
         commandValueXLabel.setText(labelX, juce::dontSendNotification);
         commandValueYLabel.setText(labelY, juce::dontSendNotification);
 
-        grid.setCommandInput(command, static_cast<int>(commandValueX.getValue()), static_cast<int>(commandValueY.getValue()));
+        if (configuredExtraCommand != static_cast<int>(command))
+            configureExtraControls(static_cast<int>(command), true);
+        updateExtraLabels();
+
+        commitCommand();
     };
     commandBox.onChange = updateCommandInput;
     commandValueX.onValueChange = updateCommandInput;
     commandValueY.onValueChange = updateCommandInput;
+    for (auto& extra : commandExtra)
+        extra.onValueChange = updateCommandInput;
+    configureExtraControls(commandBox.getSelectedId() - 1, true);
 
     trimStartSlider.onValueChange = [this]
     {
@@ -1343,7 +1390,76 @@ void FrankensteinAudioProcessorEditor::commitCommand()
     // written when Update Command is pressed.
     grid.setCommandInput(static_cast<FrankensteinAudioProcessor::Command>(commandBox.getSelectedId() - 1),
                          static_cast<int>(commandValueX.getValue()),
-                         static_cast<int>(commandValueY.getValue()));
+                         static_cast<int>(commandValueY.getValue()),
+                         static_cast<int>(commandExtra[0].getValue()),
+                         static_cast<int>(commandExtra[1].getValue()),
+                         static_cast<int>(commandExtra[2].getValue()),
+                         static_cast<int>(commandExtra[3].getValue()));
+}
+
+//  Which extra controls a command has, what they are called and their ranges.
+//  An unused control is hidden. Resetting puts them back to their defaults.
+void FrankensteinAudioProcessorEditor::configureExtraControls(int command, bool resetValues)
+{
+    struct Spec { const char* name; double lo, hi, step; };
+    std::array<Spec, 4> specs { { { "", 0, 1, 1 }, { "", 0, 1, 1 }, { "", 0, 1, 1 }, { "", 0, 1, 1 } } };
+    int used = 0;
+
+    if (command == FrankensteinAudioProcessor::CmdRoll)
+    {
+        specs[0] = { "VOLUME STEP", -100, 100, 5 };   // % added per hit
+        specs[1] = { "PITCH STEP", -12, 12, 1 };      // semitones per hit
+        specs[2] = { "GATE", 0, 100, 5 };             // % of each hit that sounds
+        used = 3;
+    }
+    else if (command == FrankensteinAudioProcessor::CmdStretch)
+    {
+        specs[0] = { "WINDOW", 0, 5, 1 };             // 0 default, 1..5 = size 0..4
+        specs[1] = { "START POSITION", 0, 100, 1 };   // % into the slice
+        specs[2] = { "BLUR", 0, 100, 1 };
+        specs[3] = { "MONO", 0, 100, 1 };             // 0 = full stereo width
+        used = 4;
+    }
+
+    configuredExtraCommand = command;
+    for (size_t i = 0; i < commandExtra.size(); ++i)
+    {
+        const auto visible = static_cast<int>(i) < used;
+        commandExtra[i].setRange(specs[i].lo, specs[i].hi, specs[i].step);
+        if (resetValues)
+            commandExtra[i].setValue(0.0, juce::dontSendNotification);
+        commandExtraName[i] = specs[i].name;
+        commandExtra[i].setVisible(visible);
+        commandExtraLabel[i].setVisible(visible);
+    }
+    updateExtraLabels();
+}
+
+void FrankensteinAudioProcessorEditor::updateExtraLabels()
+{
+    const auto command = commandBox.getSelectedId() - 1;
+    for (size_t i = 0; i < commandExtra.size(); ++i)
+    {
+        const auto v = static_cast<int>(commandExtra[i].getValue());
+        juce::String value = juce::String(v);
+
+        if (command == FrankensteinAudioProcessor::CmdRoll)
+        {
+            if (i == 0) value = (v > 0 ? "+" : "") + value + "% / hit";
+            if (i == 1) value = (v > 0 ? "+" : "") + value + " st / hit";
+            if (i == 2) value = v == 0 ? juce::String("full") : value + "%";
+        }
+        else if (command == FrankensteinAudioProcessor::CmdStretch)
+        {
+            static const char* sizes[] = { "default", "46 ms", "93 ms", "186 ms", "372 ms", "743 ms" };
+            if (i == 0) value = sizes[juce::jlimit(0, 5, v)];
+            if (i == 1) value = v == 0 ? juce::String("start") : value + "%";
+            if (i == 2) value = v == 0 ? juce::String("off") : value + "%";
+            if (i == 3) value = v == 0 ? juce::String("wide") : value + "%";
+        }
+
+        commandExtraLabel[i].setText(commandExtraName[i] + "   " + value, juce::dontSendNotification);
+    }
 }
 
 void FrankensteinAudioProcessorEditor::refreshCommandPanel()
@@ -1357,6 +1473,12 @@ void FrankensteinAudioProcessorEditor::refreshCommandPanel()
     commandBox.setSelectedId(cell.command.command + 1, juce::dontSendNotification);
     commandValueX.setValue(cell.command.valueX, juce::dontSendNotification);
     commandValueY.setValue(cell.command.valueY, juce::dontSendNotification);
+    configureExtraControls(cell.command.command, true);
+    commandExtra[0].setValue(cell.command.extra1, juce::dontSendNotification);
+    commandExtra[1].setValue(cell.command.extra2, juce::dontSendNotification);
+    commandExtra[2].setValue(cell.command.extra3, juce::dontSendNotification);
+    commandExtra[3].setValue(cell.command.extra4, juce::dontSendNotification);
+    updateExtraLabels();
     updatingFromModel = false;
 
     commitCommand();
@@ -1688,6 +1810,10 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
     const auto code = key.getKeyCode();
     const auto character = key.getTextCharacter();
 
+    // Delete or Backspace removes the selected cell: the note and its effect.
+    if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
+        return grid.deleteSelectedCell();
+
     // Ctrl+C copies the selected cell (note, velocity, slice and effect);
     // Ctrl+V pastes it onto the selected line. Cmd works the same on a Mac.
     if ((key.getModifiers().isCtrlDown() || key.getModifiers().isCommandDown())
@@ -1864,7 +1990,17 @@ void FrankensteinAudioProcessorEditor::resized()
     selectedCellLabel.setBounds(left + 448, 304, 200, 24);
     updateCommandButton.setBounds(getWidth() - 216, 268, 172, 26);
     writeCommandButton.setBounds(getWidth() - 216, 302, 172, 26);
-    hotkeyLabel.setBounds(left, 340, juce::jmax(240, getWidth() - 66), 14);
+    hotkeyLabel.setBounds(left, 386, juce::jmax(240, getWidth() - 66), 12);
+
+    // Extra controls sit to the right of the copy row; a command shows only the ones it has.
+    const auto extraX = left + 430;
+    const auto extraWidth = juce::jmax(90, (getWidth() - extraX - 230) / 4 - 8);
+    for (size_t i = 0; i < commandExtra.size(); ++i)
+    {
+        const auto x = extraX + static_cast<int>(i) * (extraWidth + 8);
+        commandExtraLabel[i].setBounds(x, 340, extraWidth, 14);
+        commandExtra[i].setBounds(x, 356, extraWidth, 24);
+    }
 
     // Copy row, under the command row so the two do not crowd each other.
     copyLabel.setBounds(left, 362, 110, 14);

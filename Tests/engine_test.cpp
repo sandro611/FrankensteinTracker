@@ -119,10 +119,13 @@ struct Rig
 
     Rig() { tables.prepare(); track.prepare(&tables); }
 
+    ft::CommandExtras extras;
+
     void row(bool hasNote, const ft::NoteParams& p, int cmd = 0, int x = 0, int y = 0,
              double glideTarget = 0.0, bool hasGlide = false, int lines = 1)
     {
-        track.processRow(hasNote, p, cmd, x, y, framesPerLine, glideTarget, hasGlide);
+        track.processRow(hasNote, p, cmd, x, y, extras, framesPerLine, glideTarget, hasGlide);
+        extras = ft::CommandExtras();
         track.tick(0);
         const double framesPerTick = framesPerLine / ft::kTicksPerLine;
         int tick = 0;
@@ -481,6 +484,135 @@ static void testEffectsDoNotLeakToNextNote()
     }
 }
 
+static double peakIn(const std::vector<float>& x, size_t a, size_t b)
+{
+    float p = 0.0f;
+    for (size_t i = a; i < b && i < x.size(); ++i) p = std::max(p, std::fabs(x[i]));
+    return p;
+}
+
+static Buf makeClick()
+{
+    Buf b;
+    b.l.resize(44100);
+    b.r.resize(44100);
+    for (size_t i = 0; i < b.l.size(); ++i)
+        b.l[i] = b.r[i] = static_cast<float>(std::exp(-static_cast<double>(i) / 400.0));
+    return b;
+}
+
+static void testRollVolumeStep()
+{
+    const auto click = makeClick();
+    Rig rig;
+    rig.extras.e1 = -25;                                   // each hit 25% quieter
+    rig.row(true, makeNote(click, 0.0, false), ft::kRoll, 4, 1, 0.0, false, 1);
+    const size_t slot = static_cast<size_t>(rig.framesPerLine / 4.0);
+    const double p0 = peakIn(rig.out, 0, slot - 50);
+    const double p1 = peakIn(rig.out, slot + 20, 2 * slot - 50);
+    const double p3 = peakIn(rig.out, 3 * slot + 20, 4 * slot - 50);
+    std::printf("roll volume step -25%%: hit peaks %.3f %.3f ... %.3f\n", p0, p1, p3);
+    CHECK(p1 < p0 * 0.85 && p3 < p1 * 0.8, "roll volume did not fall");
+}
+
+static void testRollPitchStep()
+{
+    const auto sine = makeSine(220.0, 1.0);
+    Rig rig;
+    rig.extras.e2 = 12;                                    // each hit an octave higher
+    rig.row(true, makeNote(sine, 0.0, true), ft::kRoll, 3, 1, 0.0, false, 1);
+    const size_t slot = static_cast<size_t>(rig.framesPerLine / 3.0);
+    const double h0 = zeroCrossHz(rig.out, 200, slot - 200);
+    const double h1 = zeroCrossHz(rig.out, slot + 200, 2 * slot - 200);
+    const double h2 = zeroCrossHz(rig.out, 2 * slot + 200, 3 * slot - 200);
+    std::printf("roll pitch step +12: %.0f %.0f %.0f Hz\n", h0, h1, h2);
+    CHECK(h1 > h0 * 1.7 && h2 > h1 * 1.7, "roll pitch did not climb");
+}
+
+static void testRollGate()
+{
+    const auto sine = makeSine(440.0, 1.0);
+    Rig rig;
+    rig.extras.e3 = 25;                                    // each hit sounds for a quarter of its slot
+    rig.row(true, makeNote(sine, 0.0, true), ft::kRoll, 2, 1, 0.0, false, 1);
+    const size_t slot = static_cast<size_t>(rig.framesPerLine / 2.0);
+    const double open = rms(rig.out, 100, static_cast<size_t>(slot * 0.2));
+    const double closed = rms(rig.out, static_cast<size_t>(slot * 0.5), static_cast<size_t>(slot * 0.9));
+    std::printf("roll gate 25%%: open %.3f closed %.5f\n", open, closed);
+    CHECK(open > 0.2 && closed < 0.01, "gate did not close");
+}
+
+static void testRollRevertsAfterItEnds()
+{
+    const auto sine = makeSine(220.0, 3.0);
+    Rig rig;
+    rig.extras.e2 = 12;
+    rig.row(true, makeNote(sine, 0.0, true), ft::kRoll, 3, 1, 0.0, false, 1);
+    rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 2);
+    const double hz = zeroCrossHz(rig.out, rig.out.size() - 3000, rig.out.size() - 200);
+    std::printf("pitch after the roll ended: %.0f Hz (expect 220)\n", hz);
+    CHECK(std::fabs(hz - 220.0) < 40.0, "roll pitch step stayed after the roll");
+}
+
+static void testStretchPosition()
+{
+    //  First half 220 Hz, second half 880 Hz. Freeze at 70% must hold the 880.
+    Buf b;
+    b.l.resize(88200);
+    b.r.resize(88200);
+    for (size_t i = 0; i < b.l.size(); ++i)
+        b.l[i] = b.r[i] = 0.5f * static_cast<float>(std::sin(2.0 * kPi * (i < 44100 ? 220.0 : 880.0) * static_cast<double>(i) / kSR));
+    Rig rig;
+    rig.extras.e2 = 70;
+    rig.row(true, makeNote(b, 0.0, true), ft::kStretch, 15, 15, 0.0, false, 1);
+    rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 3);
+    const double hz = dominantHz(rig.out, rig.out.size() - 9000, 12);
+    std::printf("S freeze starting at 70%%: %.0f Hz (expect 880)\n", hz);
+    CHECK(std::fabs(hz - 880.0) < 25.0, "stretch position ignored (%.0f Hz)", hz);
+}
+
+static void testStretchMonoAndBlur()
+{
+    auto noise = makeNoise(2.0);
+    noise.r = noise.l;                                     // identical channels, so only the phases can differ
+    ft::StretchTables tables;
+    tables.prepare();
+    auto run = [&](float mono, float blur, std::vector<float>& l, std::vector<float>& r)
+    {
+        ft::Stretcher st;
+        st.allocate();
+        st.start(&tables, 13, noise.src(), 0, static_cast<int>(noise.l.size()), true, false, 0.0, 1.0, 21u);
+        st.setStretch(4.0, false);
+        st.setMono(mono);
+        st.setBlur(blur);
+        for (int i = 0; i < static_cast<int>(3.0 * kSR); ++i)
+        {
+            float a, b;
+            st.render(a, b);
+            CHECK(std::isfinite(a) && std::isfinite(b), "non-finite with mono/blur");
+            l.push_back(a);
+            r.push_back(b);
+        }
+    };
+
+    std::vector<float> l, r;
+    run(1.0f, 0.0f, l, r);
+    double diff = 0.0;
+    for (size_t i = 20000; i < l.size(); ++i) diff = std::max(diff, static_cast<double>(std::fabs(l[i] - r[i])));
+    std::printf("mono 100%% on identical channels: largest L-R difference %.6f\n", diff);
+    CHECK(diff < 1e-3, "mono phases not shared (%.5f)", diff);
+
+    const auto inRms = rms(noise.l, 0, noise.l.size());
+    for (float blur : { 0.3f, 1.0f })
+    {
+        std::vector<float> bl, br;
+        run(0.0f, blur, bl, br);
+        const double level = rms(bl, static_cast<size_t>(0.5 * kSR), bl.size());
+        std::printf("blur %.0f%%: level ratio %.3f\n", blur * 100.0, level / inRms);
+        CHECK(level / inRms > 0.7 && level / inRms < 1.3, "blur changed the level (%.3f)", level / inRms);
+    }
+}
+
 static void testGlide()
 {
     const auto sine = makeSine(220.0, 3.0);
@@ -527,6 +659,12 @@ int main()
     testStretchThroughRowCommand();
     testStretchSwitchIsClickFree();
     testGlide();
+    testRollVolumeStep();
+    testRollPitchStep();
+    testRollGate();
+    testRollRevertsAfterItEnds();
+    testStretchPosition();
+    testStretchMonoAndBlur();
     testEffectsDoNotLeakToNextNote();
     testCpuCost();
 

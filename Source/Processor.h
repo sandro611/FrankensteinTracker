@@ -57,6 +57,13 @@ public:
         int command = CmdNone;
         int valueX = 0;
         int valueY = 0;
+        //  Optional extra controls (roll: volume step, pitch step, gate; stretch:
+        //  window, start position, blur, mono). 0 always means "as before", so
+        //  projects saved without them load unchanged.
+        int extra1 = 0;
+        int extra2 = 0;
+        int extra3 = 0;
+        int extra4 = 0;
     };
 
     struct Cell

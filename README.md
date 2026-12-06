@@ -44,6 +44,32 @@ ends.
 | `C` | Note cut / off | `x` ticks (0–5) | line |
 | `F` | Reverse | `00` forward, anything else backwards | note |
 
+### Extra controls
+
+Note roll and time stretch have extra sliders under the command row (a `+` after
+the command in the grid, like `S28+`, means a line uses them). Leaving them at
+zero gives the plain effect.
+
+**Note roll `E`**: `x` repeats per line, `y` lines, plus
+- **Volume step**: change in level per hit, -100% to +100% (negative = decay,
+  positive = crescendo).
+- **Pitch step**: semitones added per hit, -12 to +12 (a rising or falling roll).
+  The pitch returns to normal when the roll ends.
+- **Gate**: how much of each hit sounds before it closes, 5% to 100% (0 = full).
+
+**Time stretch `S`**: `xy` amount, plus
+- **Window**: 0 = default (or `W`), 1 to 5 = 46 ms to 743 ms. Small keeps
+  transients, large gives the washed-out sound.
+- **Start position**: where in the slice the stretch reads from, 0 to 100%.
+  With `SFF` (freeze) this holds one chosen moment of the sound.
+- **Blur**: smears the spectrum, so tones turn into soft clouds.
+- **Mono**: 0 = full stereo width, 100 = left and right share their phases
+  (a narrow, focused sound).
+
+On a line with no note, changing these adjusts the stretching note (a new
+start position jumps there). A new window size applies the next time the
+stretch starts.
+
 ### Time stretching
 
 `S` is Paul's Extreme Sound Stretch: the sound is cut into overlapping windows,
@@ -65,6 +91,18 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
   stretched note move in steps of one window.
 - Stretched notes smear their attack by half a window; that is part of the
   sound.
+
+## Editing keys
+
+`Delete` or `Backspace` clears the selected cell (the note and its effect).
+`Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
+
+## Copy and paste
+
+Select a cell in the grid, press **Ctrl+C** to copy it and select another line
+(any track) and press **Ctrl+V** to paste. The whole cell comes along: note,
+velocity, slice and effect. The slice number is kept within what the destination
+track has. The clipboard survives closing the plugin window.
 
 ## Tests
 

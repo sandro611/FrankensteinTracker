@@ -10,7 +10,8 @@ public:
     explicit TrackerGrid(FrankensteinAudioProcessor& processorToUse);
 
     void setNoteInput(int note, int velocity, int slice);
-    void setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY);
+    void setCommandInput(FrankensteinAudioProcessor::Command command, int valueX, int valueY,
+                         int extra1 = 0, int extra2 = 0, int extra3 = 0, int extra4 = 0);
     void applyCommandToSelectedLine();
     void toggleCommandOnSelectedLine();
     void copyPatternToPattern(int fromPattern, int toPattern);
@@ -18,6 +19,7 @@ public:
     //  Ctrl+C / Ctrl+V: the whole selected cell (note, velocity, slice and effect).
     bool copySelectedCell();
     bool pasteToSelectedCell();
+    bool deleteSelectedCell();
 
     void setSelectedTrack(int track);
     void setSelectedLine(int line);
@@ -149,6 +151,8 @@ private:
     void refreshEverythingFromProcessor();
     void refreshCommandPanel();
     void commitCommand();
+    void configureExtraControls(int command, bool resetValues);
+    void updateExtraLabels();
 
     FrankensteinAudioProcessor& processor;
     TrackerGrid grid;
@@ -172,6 +176,10 @@ private:
     juce::ComboBox commandBox;
     juce::Slider commandValueX;
     juce::Slider commandValueY;
+    std::array<juce::Slider, 4> commandExtra;
+    std::array<juce::Label, 4> commandExtraLabel;
+    std::array<juce::String, 4> commandExtraName;
+    int configuredExtraCommand = -1;
 
     juce::Slider trimStartSlider;
     juce::Slider trimEndSlider;

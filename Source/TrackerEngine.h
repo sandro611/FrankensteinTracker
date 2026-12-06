@@ -63,6 +63,13 @@ enum CommandId
     kNumCommands
 };
 
+//  The four optional extra values a command can carry beyond its x and y.
+//  What they mean depends on the command (see the table in README.md).
+struct CommandExtras
+{
+    int e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+};
+
 struct SampleSource
 {
     const float* left = nullptr;
@@ -191,6 +198,10 @@ public:
             outBuf[c].assign(maxN / 2, 0.0f);
             tail[c].assign(maxN / 2, 0.0f);
         }
+        mag.assign(maxN / 2 + 1, 0.0f);
+        magTmp.assign(maxN / 2 + 1, 0.0f);
+        prefix.assign(maxN / 2 + 2, 0.0);
+        phase.assign(maxN / 2 + 1, 0.0f);
     }
 
     bool isAllocated() const { return !re[0].empty(); }
@@ -237,6 +248,11 @@ public:
 
     void setRate(double r) { rate = r; }
     void setReverse(bool r) { reverse = r; }
+    void setBlur(float amount) { blur = std::clamp(amount, 0.0f, 1.0f); }
+    void setMono(float amount) { mono = std::clamp(amount, 0.0f, 1.0f); }
+
+    //  Moves where the next window reads from (a position in the sample, in frames).
+    void seek(double position) { pos = position; }
 
     bool isRunning() const { return running; }
     bool isFinished() const { return finished; }
@@ -307,6 +323,37 @@ private:
         return data[rs + i0] * (1.0f - f) + data[rs + i1] * f;
     }
 
+    //  Box-filters the magnitude spectrum (radius grows with the square of the
+    //  blur amount), then rescales so the energy stays what it was.
+    void blurMagnitudes()
+    {
+        const int count = half + 1;
+        const int radius = std::max(1, static_cast<int>(std::lround(static_cast<double>(blur) * blur * (n / 64.0))));
+        float* m = mag.data();
+        float* out = magTmp.data();
+
+        prefix[0] = 0.0;
+        double before = 0.0;
+        for (int i = 0; i < count; ++i)
+        {
+            prefix[static_cast<size_t>(i + 1)] = prefix[static_cast<size_t>(i)] + m[i];
+            before += static_cast<double>(m[i]) * m[i];
+        }
+
+        double after = 0.0;
+        for (int k = 0; k < count; ++k)
+        {
+            const int lo = std::max(0, k - radius);
+            const int hi = std::min(count - 1, k + radius);
+            out[k] = static_cast<float>((prefix[static_cast<size_t>(hi + 1)] - prefix[static_cast<size_t>(lo)]) / (hi - lo + 1));
+            after += static_cast<double>(out[k]) * out[k];
+        }
+
+        const float scale = after > 1.0e-20 ? static_cast<float>(std::sqrt(before / after)) : 1.0f;
+        for (int k = 0; k < count; ++k)
+            m[k] = out[k] * scale;
+    }
+
     void generateHop()
     {
         const double dir = reverse ? -1.0 : 1.0;
@@ -327,17 +374,39 @@ private:
 
             fftTransform(*size, R, I, false);
 
-            R[0] = std::sqrt(R[0] * R[0] + I[0] * I[0]);
+            //  Magnitudes only: the phases are thrown away.
+            float* m = mag.data();
+            for (int k = 0; k <= half; ++k)
+                m[k] = std::sqrt(R[k] * R[k] + I[k] * I[k]);
+
+            if (blur > 0.0f)
+                blurMagnitudes();
+
+            R[0] = m[0];
             I[0] = 0.0f;
-            R[half] = std::sqrt(R[half] * R[half] + I[half] * I[half]);
+            R[half] = m[half];
             I[half] = 0.0f;
 
+            //  Left picks fresh random phases. Right starts from the same ones and
+            //  drifts away from them by (1 - mono): mono 1 = identical, 0 = independent.
+            const float wide = 1.0f - mono;
             for (int k = 1; k < half; ++k)
             {
-                const float m = std::sqrt(R[k] * R[k] + I[k] * I[k]);
-                const float ph = static_cast<float>(twoPi) * nextRandom();
-                R[k] = m * std::cos(ph);
-                I[k] = m * std::sin(ph);
+                float angle;
+                if (c == 0)
+                {
+                    phase[static_cast<size_t>(k)] = static_cast<float>(twoPi) * nextRandom();
+                    angle = phase[static_cast<size_t>(k)];
+                }
+                else
+                {
+                    angle = phase[static_cast<size_t>(k)];
+                    if (wide > 0.0f)
+                        angle += wide * static_cast<float>(twoPi) * nextRandom();
+                }
+
+                R[k] = m[k] * std::cos(angle);
+                I[k] = m[k] * std::sin(angle);
                 R[n - k] = R[k];
                 I[n - k] = -I[k];
             }
@@ -378,8 +447,11 @@ private:
     int rs = 0, rend = 0, n = 0, half = 0, outIndex = 0;
     bool loop = false, reverse = false, running = false, finished = true, exhausted = false, freeze = false;
     double pos = 0.0, rate = 1.0, stretch = 1.0;
+    float blur = 0.0f, mono = 0.0f;
     uint32_t seed = 1u;
     std::array<std::vector<float>, 2> re, im, outBuf, tail;
+    std::vector<float> mag, magTmp, phase;
+    std::vector<double> prefix;
 };
 
 //  ------------------------------------------------------------------------
@@ -402,10 +474,18 @@ struct NoteParams
 
 //  The settings the NEXT note will start with. Rebuilt from scratch for every
 //  note, so nothing carries over from one note to the next.
+struct StretchSettings
+{
+    int amount = 0;           // 0 off, 1..254 amount, 255 freeze
+    int window = 3;           // 0..4
+    float position = 0.0f;    // 0..1 where in the slice the stretch reads from (0 = natural)
+    float blur = 0.0f;        // 0..1 smears the spectrum
+    float mono = 0.0f;        // 0..1 how alike the left and right phases are (0 = full width)
+};
+
 struct TrackState
 {
-    int stretch = 0;          // S: 0 off, 1..254 amount, 255 freeze
-    int window = 3;           // W: 0..4
+    StretchSettings stretch;  // S / W
     bool reverse = false;     // F
     float level = 1.0f;       // L
     float panL = 1.0f, panR = 1.0f;
@@ -464,6 +544,7 @@ public:
         rollRowsLeft = 0;
         rollCounter = 0.0;
         retrigGain = 1.0f;
+        clearRoll();
         vibPhase = tremPhase = 0.0;
 
         const double sliceLen = static_cast<double>(std::max(1, p.sliceEnd - p.sliceStart));
@@ -475,12 +556,12 @@ public:
         wS = 0.0f;
         wTarget = 0.0f;
         stretchValue = 0;
-        windowIndex = ts.window;
+        windowIndex = ts.stretch.window;
         st.stop();
 
         updateRate();
-        if (ts.stretch > 0)
-            setStretch(ts.stretch, ts.window, true);
+        if (ts.stretch.amount > 0)
+            setStretch(ts.stretch, true);
     }
 
     //  Clears what lasts one row. Pitch and volume that effects already moved stay.
@@ -491,7 +572,7 @@ public:
         clearRowEffects();
         cutTick = -1;
         if (rollRowsLeft > 0 && --rollRowsLeft == 0)
-            rollEveryFrames = 0.0;
+            clearRoll();
     }
 
     void beginRelease(int frames)
@@ -518,11 +599,15 @@ public:
         panR = right;
     }
 
-    void setStretch(int value, int window, bool immediate)
+    void setStretch(const StretchSettings& s, bool immediate)
     {
-        windowIndex = std::clamp(window, 0, StretchTables::kNumSizes - 1);
+        windowIndex = std::clamp(s.window, 0, StretchTables::kNumSizes - 1);
+        stretchBlur = s.blur;
+        stretchMono = s.mono;
+        const double sliceLen = static_cast<double>(std::max(1, np.sliceEnd - np.sliceStart));
+        const double seekTo = np.sliceStart + std::clamp(static_cast<double>(s.position), 0.0, 1.0) * (sliceLen - 1.0);
 
-        if (value <= 0)
+        if (s.amount <= 0)
         {
             stretchValue = 0;
             if (wTarget > 0.5f || wS > 0.0f)
@@ -540,20 +625,27 @@ public:
             return;
         }
 
-        stretchValue = value;
-        const bool freezeOn = value >= 255;
-        st.setStretch(freezeOn ? 1.0 : stretchFactorFor(value), freezeOn);
+        stretchValue = s.amount;
+        const bool freezeOn = s.amount >= 255;
+        st.setStretch(freezeOn ? 1.0 : stretchFactorFor(s.amount), freezeOn);
+        st.setBlur(stretchBlur);
+        st.setMono(stretchMono);
 
         if (wTarget < 0.5f)
         {
-            beginStretch(pos);
+            beginStretch(s.position > 0.0f ? seekTo : pos);
             wTarget = 1.0f;
             if (immediate)
                 wS = 1.0f;
         }
+        else if (s.position > 0.0f)
+        {
+            st.seek(seekTo);
+        }
     }
 
-    void applyCommand(int command, int x, int y, double framesPerLine, double glideTargetSemis, bool hasGlideTarget)
+    void applyCommand(int command, int x, int y, const CommandExtras& ex, double framesPerLine,
+                      double glideTargetSemis, bool hasGlideTarget)
     {
         const int v = (x << 4) | y;
         switch (command)
@@ -578,6 +670,13 @@ public:
                 rollEveryFrames = framesPerLine / static_cast<double>(std::max(1, x));
                 rollRowsLeft = std::max(1, y);
                 rollCounter = 0.0;
+                rollHits = 0;
+                rollVolStep = std::clamp(ex.e1, -100, 100) / 100.0f;
+                rollPitchStep = std::clamp(ex.e2, -24, 24);
+                rollGate = std::clamp(ex.e3, 0, 100) / 100.0;
+                rollGain = 1.0f;
+                rollPitchOffset = 0.0;
+                gateEnv = 1.0f;
                 break;
             case kCut:
                 cutTick = x;
@@ -666,7 +765,7 @@ public:
         }
 
         const double hostRate = std::max(1.0, np.hostSampleRate);
-        double semis = pitch + arpSemis;
+        double semis = pitch + arpSemis + rollPitchOffset;
         if (vibSpeed > 0 && vibDepth > 0)
         {
             semis += static_cast<double>(vibDepth) * 0.07 * std::sin(vibPhase);
@@ -692,7 +791,14 @@ public:
             if (rollCounter >= rollEveryFrames)
             {
                 rollCounter -= rollEveryFrames;
-                retrigger();
+                rollHit();
+            }
+
+            //  Gate: each hit sounds for a share of its slot, then closes quickly.
+            if (rollGate > 0.0)
+            {
+                const float target = rollCounter < rollEveryFrames * rollGate ? 1.0f : 0.0f;
+                gateEnv += std::clamp(target - gateEnv, -1.0f / 48.0f, 1.0f / 48.0f);
             }
         }
 
@@ -719,7 +825,7 @@ public:
         const float outLeft = dl * (1.0f - wS) + sl * wS;
         const float outRight = dr * (1.0f - wS) + sr * wS;
 
-        const float g = np.velocity * trackGain * level * np.gain * retrigGain * trem * relG;
+        const float g = np.velocity * trackGain * level * np.gain * retrigGain * rollGain * gateEnv * trem * relG;
         outL += outLeft * g * panL;
         outR += outRight * g * panR;
 
@@ -780,7 +886,31 @@ private:
 
         const bool freezeOn = stretchValue >= 255;
         st.setStretch(freezeOn ? 1.0 : stretchFactorFor(stretchValue), freezeOn);
+        st.setBlur(stretchBlur);
+        st.setMono(stretchMono);
         stretchSeed = stretchSeed * 1664525u + 1013904223u;
+    }
+
+    void clearRoll()
+    {
+        rollEveryFrames = 0.0;
+        rollRowsLeft = 0;
+        rollHits = 0;
+        rollVolStep = 0.0f;
+        rollPitchStep = 0;
+        rollGate = 0.0;
+        rollGain = 1.0f;
+        rollPitchOffset = 0.0;
+        gateEnv = 1.0f;
+    }
+
+    //  One repeat of a roll: restart the note, then step volume and pitch.
+    void rollHit()
+    {
+        retrigger();
+        ++rollHits;
+        rollGain = std::clamp(1.0f + rollVolStep * static_cast<float>(rollHits), 0.0f, 2.0f);
+        rollPitchOffset = static_cast<double>(rollPitchStep) * rollHits;
     }
 
     void retrigger()
@@ -849,8 +979,10 @@ private:
     bool glideActive = false;
     int retrigEvery = 0;
     float retrigDecay = 1.0f, retrigGain = 1.0f;
-    double rollEveryFrames = 0.0, rollCounter = 0.0;
-    int rollRowsLeft = 0;
+    double rollEveryFrames = 0.0, rollCounter = 0.0, rollGate = 0.0, rollPitchOffset = 0.0;
+    int rollRowsLeft = 0, rollHits = 0, rollPitchStep = 0;
+    float rollVolStep = 0.0f, rollGain = 1.0f, gateEnv = 1.0f;
+    float stretchBlur = 0.0f, stretchMono = 0.0f;
 };
 
 //  ------------------------------------------------------------------------
@@ -889,7 +1021,7 @@ public:
     }
 
     //  One row for this track. `hasNote` says whether `params` holds a new note.
-    void processRow(bool hasNote, NoteParams params, int command, int x, int y,
+    void processRow(bool hasNote, NoteParams params, int command, int x, int y, const CommandExtras& ex,
                     double framesPerLine, double glideTargetSemis, bool hasGlideTarget)
     {
         const int v = (x << 4) | y;
@@ -903,8 +1035,15 @@ public:
 
         switch (command)
         {
-            case kStretch:       ts.stretch = v; break;
-            case kStretchWindow: ts.window = std::clamp(x, 0, StretchTables::kNumSizes - 1); break;
+            case kStretch:
+                ts.stretch.amount = v;
+                if (ex.e1 > 0)
+                    ts.stretch.window = std::clamp(ex.e1 - 1, 0, StretchTables::kNumSizes - 1);
+                ts.stretch.position = std::clamp(ex.e2, 0, 100) / 100.0f;
+                ts.stretch.blur = std::clamp(ex.e3, 0, 100) / 100.0f;
+                ts.stretch.mono = std::clamp(ex.e4, 0, 100) / 100.0f;
+                break;
+            case kStretchWindow: ts.stretch.window = std::clamp(x, 0, StretchTables::kNumSizes - 1); break;
             case kReverse:       ts.reverse = v != 0; break;
             case kLevel:         ts.level = static_cast<float>(v) / 255.0f; break;
             case kPan:           ts.setPan((static_cast<float>(v) - 128.0f) / 127.0f); break;
@@ -933,7 +1072,7 @@ public:
         {
             switch (command)
             {
-                case kStretch:       voice.setStretch(ts.stretch, ts.window, false); break;
+                case kStretch:       voice.setStretch(ts.stretch, false); break;
                 case kReverse:       voice.setReverse(ts.reverse); break;
                 case kLevel:         voice.setLevel(ts.level); break;
                 case kPan:           voice.setPan(ts.panL, ts.panR); break;
@@ -944,7 +1083,7 @@ public:
         if (command == kVolumeSlide)
             volumeSlide = static_cast<float>(x - y) / 64.0f;
 
-        voice.applyCommand(command, x, y, framesPerLine, glideTargetSemis, hasGlideTarget);
+        voice.applyCommand(command, x, y, ex, framesPerLine, glideTargetSemis, hasGlideTarget);
     }
 
     void tick(int t)
