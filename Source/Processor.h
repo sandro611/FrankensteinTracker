@@ -133,6 +133,9 @@ public:
     Cell getCell(int pattern, int channel, int line) const;
     //  Note clipboard for the grid (Ctrl+C / Ctrl+V). It lives here rather than in
     //  the editor so it survives closing and reopening the plugin window. Not saved.
+    //  Keep the plugin window above other windows (Windows). Window preference, not saved with the project.
+    std::atomic<bool> alwaysOnTop { true };
+
     Cell clipboardCell {};
     bool hasClipboardCell = false;
 

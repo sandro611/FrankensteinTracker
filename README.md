@@ -97,6 +97,21 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 `Delete` or `Backspace` clears the selected cell (the note and its effect).
 `Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
 
+## Mouse
+
+- **Wheel** over the grid scrolls the lines. **Ctrl+wheel** changes the slice of the
+  cell under the mouse, **Ctrl+Shift+wheel** its note.
+- **Double-click** any slider to put it back to its starting value (the effect
+  sliders go to 0).
+- **Drop audio files** (wav, aif, flac, ogg, mp3) onto the window to load them: over a
+  track's column they go to that track, anywhere else to the selected track.
+  Dropping several files fills the tracks after the one you dropped on.
+- **Minimise** (the dash, top right) shrinks the window to the transport strip;
+  click it again to restore.
+- **ON TOP** (top right, on by default) keeps the plugin window above other
+  windows. It only touches a window that holds just this plugin; if your DAW
+  docks the plugin inside its main window, that window is left alone.
+
 ## Copy and paste
 
 Select a cell in the grid, press **Ctrl+C** to copy it and select another line

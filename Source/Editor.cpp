@@ -1,3 +1,13 @@
+#if defined(_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+#endif
+
 #include "Editor.h"
 #include "Shared.h"
 
@@ -451,6 +461,15 @@ void TrackerGrid::mouseDoubleClick(const juce::MouseEvent& event)
 
 void TrackerGrid::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
 {
+    // A plain wheel scrolls the lines (the viewport around the grid does it).
+    // Ctrl+wheel changes the slice of the cell under the mouse, and
+    // Ctrl+Shift+wheel changes its note.
+    if (!(event.mods.isCtrlDown() || event.mods.isCommandDown()))
+    {
+        juce::Component::mouseWheelMove(event, wheel);
+        return;
+    }
+
     int line = 0;
     int track = -1;
     if (!hitTestCell(event.getPosition(), line, track) || track < 0)
@@ -796,6 +815,28 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setResizable(true, true);
     setResizeLimits(760, 620, 1900, 1300);
 
+    minimiseButton.setButtonText(juce::String::fromUTF8("\xe2\x80\x93"));        // en dash
+    minimiseButton.setTooltip("Minimise: shrink the window to the transport strip. Click again to restore");
+    minimiseButton.setColour(juce::TextButton::buttonColourId, panelRaised);
+    minimiseButton.setColour(juce::TextButton::textColourOffId, textColour);
+    minimiseButton.onClick = [this] { toggleMinimised(); };
+    addAndMakeVisible(minimiseButton);
+
+    pinButton.setButtonText("ON TOP");
+    pinButton.setClickingTogglesState(true);
+    pinButton.setToggleState(processor.alwaysOnTop.load(), juce::dontSendNotification);
+    pinButton.setTooltip("Keep the plugin window above other windows (Windows)");
+    pinButton.setColour(juce::TextButton::buttonColourId, panelRaised);
+    pinButton.setColour(juce::TextButton::buttonOnColourId, accent.darker(0.5f));
+    pinButton.setColour(juce::TextButton::textColourOffId, dimText);
+    pinButton.setColour(juce::TextButton::textColourOnId, textColour);
+    pinButton.onClick = [this]
+    {
+        processor.alwaysOnTop.store(pinButton.getToggleState());
+        applyAlwaysOnTop();
+    };
+    addAndMakeVisible(pinButton);
+
     brandLabel.setText("FRANKENSTEIN TRACKER", juce::dontSendNotification);
     brandLabel.setFont(juce::Font(juce::FontOptions(22.0f, juce::Font::bold)));
     brandLabel.setColour(juce::Label::textColourId, textColour);
@@ -834,7 +875,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setupLabel(fadeOutLabel, "FADE OUT");
     setupLabel(gainLabel, "GAIN");
     setupLabel(tuneLabel, "TUNE");
-    setupLabel(hotkeyLabel, "KEYS   1-9 quick effects (1 glide 2 vibrato 3 arp 4 roll 5 delay 6 cut 7 stretch 8 retrigger 9 reverse)   Enter write   Del delete note   Ctrl+C / Ctrl+V copy / paste");
+    setupLabel(hotkeyLabel, "KEYS   1-9 quick effects (1 glide 2 vibrato 3 arp 4 roll 5 delay 6 cut 7 stretch 8 retrigger 9 reverse)   Enter write   Del delete note   Ctrl+C / Ctrl+V copy / paste   Wheel scroll   Ctrl+Wheel slice");
     setupLabel(footerLabel, "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: slice    SHIFT + WHEEL: transpose    RIGHT CLICK: clear cell");
 
     runButton.setClickingTogglesState(true);
@@ -1036,6 +1077,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     trackerViewport.setViewedComponent(&grid, false);
     trackerViewport.setScrollBarsShown(true, false);
     trackerViewport.setScrollOnDragEnabled(false);
+    trackerViewport.setSingleStepSizes(24, 48);       // one wheel notch = two lines
     addAndMakeVisible(trackerViewport);
     addAndMakeVisible(waveform);
 
@@ -1106,6 +1148,20 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     commandBox.onChange = updateCommandInput;
     commandValueX.onValueChange = updateCommandInput;
     commandValueY.onValueChange = updateCommandInput;
+    // Double-clicking a slider puts it back to its starting value. (Sliders tied to
+    // a plugin parameter, like the track volumes, tempo and master, already return
+    // to that parameter's default.)
+    commandValueX.setDoubleClickReturnValue(true, 0.0);
+    commandValueY.setDoubleClickReturnValue(true, 0.0);
+    velocitySlider.setDoubleClickReturnValue(true, 100.0);
+    gainSlider.setDoubleClickReturnValue(true, 1.0);
+    tuneSemiSlider.setDoubleClickReturnValue(true, 0.0);
+    tuneCentsSlider.setDoubleClickReturnValue(true, 0.0);
+    trimStartSlider.setDoubleClickReturnValue(true, 0.0);
+    trimEndSlider.setDoubleClickReturnValue(true, 1.0);
+    fadeInSlider.setDoubleClickReturnValue(true, 0.0);
+    fadeOutSlider.setDoubleClickReturnValue(true, 0.0);
+
     for (auto& extra : commandExtra)
         extra.onValueChange = updateCommandInput;
     configureExtraControls(commandBox.getSelectedId() - 1, true);
@@ -1336,6 +1392,188 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     processor.onStateRestored = [this] { refreshEverythingFromProcessor(); };
 }
 
+//  Keeps the host's plugin window above other windows. Windows only; elsewhere
+//  the host owns window stacking and this does nothing.
+void FrankensteinAudioProcessorEditor::applyAlwaysOnTop()
+{
+#if defined(_WIN32)
+    auto* peer = getPeer();
+    if (peer == nullptr)
+        return;
+
+    auto* child = static_cast<HWND>(peer->getNativeHandle());
+    auto* root = child != nullptr ? GetAncestor(child, GA_ROOT) : nullptr;
+    if (root == nullptr)
+        return;
+
+    // Only the window that holds just this plugin is touched. A floating plugin
+    // window is owned by the host's main window, or is about the size of the
+    // editor. If the plugin is docked inside the host's main window, that window
+    // is left alone rather than pinning the whole host.
+    RECT bounds {};
+    GetWindowRect(root, &bounds);
+    const auto looksLikePluginWindow = GetWindow(root, GW_OWNER) != nullptr
+        || ((bounds.right - bounds.left) <= getWidth() + 80 && (bounds.bottom - bounds.top) <= getHeight() + 140);
+
+    if (!looksLikePluginWindow)
+        return;
+
+    SetWindowPos(root, processor.alwaysOnTop.load() ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+#endif
+}
+
+void FrankensteinAudioProcessorEditor::parentHierarchyChanged()
+{
+    // The native window only exists once the host has attached the editor, and
+    // the host may still be placing it, so apply the pin a moment later.
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    juce::Timer::callAfterDelay(250, [safeThis]
+    {
+        if (safeThis != nullptr)
+            safeThis->applyAlwaysOnTop();
+    });
+}
+
+//  Shrinks the window to the transport strip and back.
+void FrankensteinAudioProcessorEditor::toggleMinimised()
+{
+    constexpr int minimisedHeight = 116;
+
+    if (!minimised)
+    {
+        heightBeforeMinimise = getHeight();
+        minimised = true;
+        setResizeLimits(760, minimisedHeight, 1900, 1300);
+        setSize(getWidth(), minimisedHeight);
+    }
+    else
+    {
+        minimised = false;
+        setResizeLimits(760, 620, 1900, 1300);
+        setSize(getWidth(), juce::jlimit(620, 1300, heightBeforeMinimise));
+    }
+
+    minimiseButton.setButtonText(minimised ? juce::String::fromUTF8("\xe2\x96\xa1")      // white square
+                                           : juce::String::fromUTF8("\xe2\x80\x93"));    // en dash
+}
+
+//  ---- Dropping audio files onto the window -------------------------------------------
+
+namespace
+{
+bool isAudioFileName(const juce::String& path)
+{
+    static const juce::StringArray extensions { ".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3" };
+    for (const auto& extension : extensions)
+        if (path.endsWithIgnoreCase(extension))
+            return true;
+    return false;
+}
+}
+
+//  Over a track's column the file goes to that track; anywhere else it goes to the selected one.
+int FrankensteinAudioProcessorEditor::trackForDropPoint(juce::Point<int> point) const
+{
+    const auto viewportX = 20;
+    const auto lineNumberWidth = 54;
+    const auto trackWidth = (getWidth() - 40 - lineNumberWidth) / FrankensteinAudioProcessor::channelCount;
+    const auto firstTrackX = viewportX + lineNumberWidth;
+
+    if (point.y >= 186 && point.x >= firstTrackX && trackWidth > 0)
+    {
+        const auto track = (point.x - firstTrackX) / trackWidth;
+        if (track >= 0 && track < FrankensteinAudioProcessor::channelCount)
+            return track;
+    }
+
+    return juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1, selectedTrackBox.getSelectedId() - 1);
+}
+
+bool FrankensteinAudioProcessorEditor::isInterestedInFileDrag(const juce::StringArray& files)
+{
+    for (const auto& file : files)
+        if (isAudioFileName(file))
+            return true;
+    return false;
+}
+
+void FrankensteinAudioProcessorEditor::fileDragEnter(const juce::StringArray&, int x, int y)
+{
+    dropTrack = trackForDropPoint({ x, y });
+    repaint();
+}
+
+void FrankensteinAudioProcessorEditor::fileDragMove(const juce::StringArray&, int x, int y)
+{
+    const auto track = trackForDropPoint({ x, y });
+    if (track != dropTrack)
+    {
+        dropTrack = track;
+        repaint();
+    }
+}
+
+void FrankensteinAudioProcessorEditor::fileDragExit(const juce::StringArray&)
+{
+    dropTrack = -1;
+    repaint();
+}
+
+void FrankensteinAudioProcessorEditor::filesDropped(const juce::StringArray& files, int x, int y)
+{
+    const auto firstTrack = trackForDropPoint({ x, y });
+    dropTrack = -1;
+
+    // One file goes to the track it was dropped on; several fill the tracks after it.
+    auto track = firstTrack;
+    juce::String problems;
+    for (const auto& path : files)
+    {
+        if (!isAudioFileName(path))
+            continue;
+        if (track >= FrankensteinAudioProcessor::channelCount)
+        {
+            problems << "No free track left for " << juce::File(path).getFileName() << "\n";
+            continue;
+        }
+
+        juce::String error;
+        if (processor.loadSample(track, juce::File(path), error))
+        {
+            selectedTrackBox.setSelectedId(track + 1, juce::sendNotification);
+            ++track;
+        }
+        else
+        {
+            problems << juce::File(path).getFileName() << ": " << error << "\n";
+        }
+    }
+
+    refreshSampleControls();
+    repaint();
+
+    if (problems.isNotEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Sample could not be loaded", problems);
+}
+
+void FrankensteinAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+{
+    if (dropTrack < 0)
+        return;
+
+    const auto lineNumberWidth = 54;
+    const auto trackWidth = (getWidth() - 40 - lineNumberWidth) / FrankensteinAudioProcessor::channelCount;
+    const auto area = juce::Rectangle<int>(20 + lineNumberWidth + dropTrack * trackWidth, 186, trackWidth, getHeight() - 186);
+
+    g.setColour(accent.withAlpha(0.18f));
+    g.fillRect(area);
+    g.setColour(accent);
+    g.drawRect(area, 2);
+    g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
+    g.drawText("DROP TO LOAD INTO TRACK " + juce::String(dropTrack + 1), area.withHeight(40), juce::Justification::centred);
+}
+
 FrankensteinAudioProcessorEditor::~FrankensteinAudioProcessorEditor()
 {
     // The processor outlives the window. Leaving this set would call into a
@@ -1426,6 +1664,7 @@ void FrankensteinAudioProcessorEditor::configureExtraControls(int command, bool 
     {
         const auto visible = static_cast<int>(i) < used;
         commandExtra[i].setRange(specs[i].lo, specs[i].hi, specs[i].step);
+        commandExtra[i].setDoubleClickReturnValue(true, 0.0);
         if (resetValues)
             commandExtra[i].setValue(0.0, juce::dontSendNotification);
         commandExtraName[i] = specs[i].name;
@@ -1927,6 +2166,9 @@ void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
 void FrankensteinAudioProcessorEditor::resized()
 {
     const auto left = 22;
+
+    minimiseButton.setBounds(getWidth() - 46, 10, 32, 24);
+    pinButton.setBounds(getWidth() - 126, 10, 74, 24);
 
     brandLabel.setBounds(34, 14, 340, 26);
     subtitleLabel.setBounds(36, 36, 460, 15);
