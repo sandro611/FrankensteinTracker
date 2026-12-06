@@ -1,0 +1,494 @@
+//  Standalone tests for Source/TrackerEngine.h. No JUCE needed.
+//
+//    g++ -std=c++17 -O2 -I Source Tests/engine_test.cpp -o engine_test && ./engine_test
+//
+//  (MSVC: cl /std:c++17 /O2 /EHsc /I Source Tests\engine_test.cpp)
+
+#include "TrackerEngine.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond, ...)                                              \
+    do {                                                              \
+        if (!(cond)) {                                                \
+            ++failures;                                               \
+            std::printf("FAIL  %s:%d  %s  ", __FILE__, __LINE__, #cond); \
+            std::printf(__VA_ARGS__);                                 \
+            std::printf("\n");                                        \
+        }                                                             \
+    } while (0)
+
+constexpr double kSR = 44100.0;
+constexpr double kPi = 3.14159265358979323846;
+
+struct Buf
+{
+    std::vector<float> l, r;
+    ft::SampleSource src() const
+    {
+        ft::SampleSource s;
+        s.left = l.data();
+        s.right = r.data();
+        s.frames = static_cast<int>(l.size());
+        s.sampleRate = kSR;
+        return s;
+    }
+};
+
+static Buf makeSine(double hz, double seconds)
+{
+    Buf b;
+    const int n = static_cast<int>(seconds * kSR);
+    b.l.resize(static_cast<size_t>(n));
+    b.r.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        b.l[static_cast<size_t>(i)] = b.r[static_cast<size_t>(i)] = 0.5f * static_cast<float>(std::sin(2.0 * kPi * hz * i / kSR));
+    return b;
+}
+
+static Buf makeNoise(double seconds)
+{
+    Buf b;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    const int n = static_cast<int>(seconds * kSR);
+    b.l.resize(static_cast<size_t>(n));
+    b.r.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+    {
+        b.l[static_cast<size_t>(i)] = d(rng) * 0.5f;
+        b.r[static_cast<size_t>(i)] = d(rng) * 0.5f;
+    }
+    return b;
+}
+
+static ft::NoteParams makeNote(const Buf& b, double pitch = 0.0, bool loop = true)
+{
+    ft::NoteParams p;
+    p.src = b.src();
+    p.regionStart = p.sliceStart = 0;
+    p.regionEnd = p.sliceEnd = static_cast<int>(b.l.size());
+    p.hostSampleRate = kSR;
+    p.pitchSemis = pitch;
+    p.loop = loop;
+    p.slicePoints[0] = 0.0f;
+    p.slicePoints[1] = 1.0f;
+    p.slicePointCount = 2;
+    return p;
+}
+
+//  Dominant frequency of a mono block, via the same FFT the stretcher uses.
+static double dominantHz(const std::vector<float>& x, size_t start, int log2n)
+{
+    ft::StretchTables t;
+    t.prepare();
+    const auto& sz = t.size(log2n);
+    std::vector<float> re(static_cast<size_t>(sz.n)), im(static_cast<size_t>(sz.n), 0.0f);
+    for (int i = 0; i < sz.n; ++i)
+        re[static_cast<size_t>(i)] = x[start + static_cast<size_t>(i)] * sz.window[static_cast<size_t>(i)];
+    ft::fftTransform(sz, re.data(), im.data(), false);
+    int best = 1;
+    float bestMag = 0.0f;
+    for (int k = 1; k < sz.n / 2; ++k)
+    {
+        const float m = re[static_cast<size_t>(k)] * re[static_cast<size_t>(k)] + im[static_cast<size_t>(k)] * im[static_cast<size_t>(k)];
+        if (m > bestMag) { bestMag = m; best = k; }
+    }
+    return best * kSR / sz.n;
+}
+
+static double rms(const std::vector<float>& x, size_t a, size_t b)
+{
+    double s = 0.0;
+    for (size_t i = a; i < b; ++i) s += static_cast<double>(x[i]) * x[i];
+    return std::sqrt(s / static_cast<double>(b - a));
+}
+
+//  Drives one track the way the processor does: rows of `framesPerLine`, six ticks each.
+struct Rig
+{
+    ft::StretchTables tables;
+    ft::TrackEngine track;
+    double framesPerLine = 5512.5;      // 120 bpm, 4 lines per beat
+    std::vector<float> out;
+
+    Rig() { tables.prepare(); track.prepare(&tables); }
+
+    void row(bool hasNote, const ft::NoteParams& p, int cmd = 0, int x = 0, int y = 0,
+             double glideTarget = 0.0, bool hasGlide = false, int lines = 1)
+    {
+        track.processRow(hasNote, p, cmd, x, y, framesPerLine, glideTarget, hasGlide);
+        track.tick(0);
+        const double framesPerTick = framesPerLine / ft::kTicksPerLine;
+        int tick = 0;
+        const int total = static_cast<int>(framesPerLine * lines);
+        for (int i = 0; i < total; ++i)
+        {
+            if (tick + 1 < ft::kTicksPerLine && i >= (tick + 1) * framesPerTick)
+            {
+                ++tick;
+                track.tick(tick);
+            }
+            float l = 0.0f, r = 0.0f;
+            track.render(1.0f, l, r);
+            out.push_back(l);
+        }
+    }
+};
+
+static void testFftRoundTrip()
+{
+    ft::StretchTables t;
+    t.prepare();
+    const auto& sz = t.size(12);
+    std::vector<float> re(static_cast<size_t>(sz.n)), im(static_cast<size_t>(sz.n), 0.0f), orig;
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    for (auto& v : re) { v = d(rng); orig.push_back(v); }
+    ft::fftTransform(sz, re.data(), im.data(), false);
+    ft::fftTransform(sz, re.data(), im.data(), true);
+    double err = 0.0;
+    for (size_t i = 0; i < re.size(); ++i) err = std::max(err, static_cast<double>(std::fabs(re[i] / sz.n - orig[i])));
+    CHECK(err < 1e-4, "fft round trip error %g", err);
+    std::printf("fft round trip max error: %g\n", err);
+}
+
+static void testStretchPreservesPitchAndLevel()
+{
+    const auto sine = makeSine(440.0, 1.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::Stretcher st;
+    st.allocate();
+    st.start(&tables, 14, sine.src(), 0, static_cast<int>(sine.l.size()), true, false, 0.0, 1.0, 7u);
+    st.setStretch(8.0, false);
+
+    std::vector<float> out;
+    for (int i = 0; i < static_cast<int>(8.0 * kSR); ++i)
+    {
+        float l, r;
+        st.render(l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r), "non-finite output at %d", i);
+        out.push_back(l);
+    }
+
+    const double hz = dominantHz(out, static_cast<size_t>(4 * kSR), 14);
+    const double level = rms(out, static_cast<size_t>(2 * kSR), static_cast<size_t>(7 * kSR));
+    const double expected = 0.5 / std::sqrt(2.0);
+    std::printf("stretch 8x of 440 Hz sine: dominant %.1f Hz, rms %.4f (input rms %.4f)\n", hz, level, expected);
+    CHECK(std::fabs(hz - 440.0) < 8.0, "pitch drifted: %.1f Hz", hz);
+    CHECK(level > expected * 0.8 && level < expected * 1.2, "level off: %.4f vs %.4f", level, expected);
+}
+
+static void testStretchOnNoiseLevel()
+{
+    const auto noise = makeNoise(2.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::Stretcher st;
+    st.allocate();
+    st.start(&tables, 13, noise.src(), 0, static_cast<int>(noise.l.size()), true, false, 0.0, 1.0, 9u);
+    st.setStretch(4.0, false);
+    std::vector<float> out;
+    for (int i = 0; i < static_cast<int>(6.0 * kSR); ++i)
+    {
+        float l, r;
+        st.render(l, r);
+        out.push_back(l);
+    }
+    const double inRms = rms(noise.l, 0, noise.l.size());
+    const double outRms = rms(out, static_cast<size_t>(1 * kSR), static_cast<size_t>(5 * kSR));
+    std::printf("noise level: in %.4f out %.4f (ratio %.3f)\n", inRms, outRms, outRms / inRms);
+    CHECK(outRms / inRms > 0.85 && outRms / inRms < 1.15, "level ratio %.3f", outRms / inRms);
+}
+
+static void testStretchLengthOneShot()
+{
+    const auto sine = makeSine(220.0, 0.5);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::Stretcher st;
+    st.allocate();
+    st.start(&tables, 13, sine.src(), 0, static_cast<int>(sine.l.size()), false, false, 0.0, 1.0, 3u);
+    st.setStretch(10.0, false);
+    int frames = 0;
+    while (!st.isFinished() && frames < static_cast<int>(60 * kSR))
+    {
+        float l, r;
+        st.render(l, r);
+        ++frames;
+    }
+    const double seconds = frames / kSR;
+    std::printf("0.5 s one-shot at 10x lasted %.2f s\n", seconds);
+    CHECK(seconds > 4.5 && seconds < 7.5, "one-shot length %.2f s", seconds);
+}
+
+static void testFreeze()
+{
+    auto sine = makeSine(330.0, 1.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::Stretcher st;
+    st.allocate();
+    st.start(&tables, 13, sine.src(), 0, static_cast<int>(sine.l.size()), false, false, 22050.0, 1.0, 5u);
+    st.setStretch(1.0, true);
+    std::vector<float> out;
+    for (int i = 0; i < static_cast<int>(10.0 * kSR); ++i)
+    {
+        float l, r;
+        st.render(l, r);
+        out.push_back(l);
+    }
+    CHECK(!st.isFinished(), "freeze ended");
+    CHECK(rms(out, static_cast<size_t>(8 * kSR), static_cast<size_t>(9 * kSR)) > 0.2, "freeze went silent");
+    std::printf("freeze: still sounding after 10 s, 330 Hz -> %.1f Hz\n", dominantHz(out, static_cast<size_t>(8 * kSR), 13));
+}
+
+static void testPitchCorrect()
+{
+    //  Note 12 semitones up should read twice as fast: 220 -> 440 Hz.
+    const auto sine = makeSine(220.0, 1.0);
+    Rig rig;
+    rig.row(true, makeNote(sine, 12.0), 0, 0, 0, 0.0, false, 4);
+    const double hz = dominantHz(rig.out, 4000, 13);
+    std::printf("+12 semitones on 220 Hz: %.1f Hz\n", hz);
+    CHECK(std::fabs(hz - 440.0) < 12.0, "pitch %.1f", hz);
+}
+
+static void testMonophonic()
+{
+    //  Second note must replace the first; after the fade only the new pitch sounds.
+    const auto a = makeSine(220.0, 1.0);
+    const auto b = makeSine(660.0, 1.0);
+    Rig rig;
+    rig.row(true, makeNote(a), 0, 0, 0, 0.0, false, 1);
+    rig.row(true, makeNote(b), 0, 0, 0, 0.0, false, 1);
+    const size_t start = static_cast<size_t>(rig.framesPerLine) + 600;
+    const double hz = dominantHz(rig.out, start, 12);
+    std::printf("after second note: %.1f Hz (expect ~660)\n", hz);
+    CHECK(std::fabs(hz - 660.0) < 25.0, "old note still sounding: %.1f Hz", hz);
+}
+
+static void testDelayAndCut()
+{
+    const auto sine = makeSine(440.0, 1.0);
+    {
+        Rig rig;
+        rig.row(true, makeNote(sine), ft::kDelay, 3, 0, 0.0, false, 1);   // half way into the row
+        size_t first = 0;
+        while (first < rig.out.size() && std::fabs(rig.out[first]) < 1e-6f) ++first;
+        const double expected = rig.framesPerLine * 3.0 / 6.0;
+        std::printf("D03: first sound at frame %zu (expect ~%.0f)\n", first, expected);
+        CHECK(std::fabs(static_cast<double>(first) - expected) < 400.0, "delay timing %zu", first);
+    }
+    {
+        Rig rig;
+        rig.row(true, makeNote(sine), ft::kCut, 2, 0, 0.0, false, 1);     // a third of the way
+        size_t last = 0;
+        for (size_t i = 0; i < rig.out.size(); ++i)
+            if (std::fabs(rig.out[i]) > 1e-4f) last = i;
+        const double expected = rig.framesPerLine * 2.0 / 6.0;
+        std::printf("C02: last sound at frame %zu (expect ~%.0f + 64 fade)\n", last, expected);
+        CHECK(std::fabs(static_cast<double>(last) - expected) < 400.0, "cut timing %zu", last);
+    }
+}
+
+static void testCutOnEmptyRowIsNoteOff()
+{
+    const auto sine = makeSine(440.0, 1.0);
+    Rig rig;
+    rig.row(true, makeNote(sine), 0, 0, 0, 0.0, false, 1);
+    ft::NoteParams none;
+    rig.row(false, none, ft::kCut, 0, 0, 0.0, false, 2);
+    const size_t tailStart = static_cast<size_t>(rig.framesPerLine) + 400;
+    CHECK(rms(rig.out, tailStart, rig.out.size()) < 1e-4, "C00 on an empty row did not stop the note");
+}
+
+static void testSlideChangesPitchAndStays()
+{
+    const auto sine = makeSine(220.0, 1.0);
+    Rig rig;
+    rig.row(true, makeNote(sine), 0, 0, 0, 0.0, false, 1);
+    const double before = dominantHz(rig.out, 1000, 12);
+    ft::NoteParams none;
+    rig.row(false, none, ft::kSlideUp, 0x2, 0x0, 0.0, false, 1);    // 0x20/32 = 1 semitone per tick
+    rig.row(false, none, 0, 0, 0, 0.0, false, 1);                   // slide stops, pitch stays
+    const double after = dominantHz(rig.out, rig.out.size() - 5000, 12);
+    const double expectedRatio = std::exp2(5.0 / 12.0);             // 5 ticks of +1 semitone
+    std::printf("slide up: %.1f Hz -> %.1f Hz (ratio %.3f, expect %.3f)\n", before, after, after / before, expectedRatio);
+    CHECK(std::fabs(after / before - expectedRatio) < 0.06, "slide ratio %.3f", after / before);
+}
+
+static double zeroCrossHz(const std::vector<float>& x, size_t a, size_t b)
+{
+    int crossings = 0;
+    for (size_t i = a + 1; i < b; ++i)
+        if ((x[i - 1] < 0.0f) != (x[i] < 0.0f)) ++crossings;
+    return crossings / 2.0 / (static_cast<double>(b - a) / kSR);
+}
+
+static void testArpeggioUsesTicks()
+{
+    const auto sine = makeSine(220.0, 1.0);
+    Rig rig;
+    rig.row(true, makeNote(sine), ft::kArpeggio, 12, 0, 0.0, false, 1);   // ticks: root, +12, root, root, +12, root
+    const size_t tick = static_cast<size_t>(rig.framesPerLine / 6.0);
+    const double t0 = zeroCrossHz(rig.out, 100, tick - 100);
+    const double t1 = zeroCrossHz(rig.out, tick + 100, 2 * tick - 100);
+    const double t2 = zeroCrossHz(rig.out, 2 * tick + 100, 3 * tick - 100);
+    const double t4 = zeroCrossHz(rig.out, 4 * tick + 100, 5 * tick - 100);
+    std::printf("arp ticks 0,1,2,4: %.0f %.0f %.0f %.0f Hz\n", t0, t1, t2, t4);
+    CHECK(std::fabs(t0 - 220.0) < 45.0 && std::fabs(t1 - 440.0) < 60.0, "tick 0/1 wrong");
+    CHECK(std::fabs(t2 - 220.0) < 45.0 && std::fabs(t4 - 440.0) < 60.0, "tick 2/4 wrong");
+}
+
+static void testRollAndRetrigger()
+{
+    //  A decaying click so a restart is visible as a jump in level.
+    Buf b;
+    b.l.resize(44100);
+    b.r.resize(44100);
+    for (size_t i = 0; i < b.l.size(); ++i)
+        b.l[i] = b.r[i] = static_cast<float>(std::exp(-static_cast<double>(i) / 800.0));
+    auto count = [](const std::vector<float>& o)
+    {
+        int hits = 0;
+        for (size_t i = 1; i < o.size(); ++i)
+            if (o[i] > o[i - 1] + 0.3f) ++hits;
+        return hits;
+    };
+
+    {
+        Rig rig;
+        auto p = makeNote(b, 0.0, false);
+        rig.row(true, p, ft::kRoll, 4, 1, 0.0, false, 1);
+        const int hits = count(rig.out);
+        std::printf("roll 4 per row: %d restarts (expect 3 after the first hit)\n", hits);
+        CHECK(hits >= 3 && hits <= 4, "roll restarts %d", hits);
+    }
+    {
+        Rig rig;
+        auto p = makeNote(b, 0.0, false);
+        rig.row(true, p, ft::kRetrigger, 2, 0, 0.0, false, 1);               // every 2 ticks -> ticks 2 and 4
+        const int hits = count(rig.out);
+        std::printf("retrigger every 2 ticks: %d restarts (expect 2)\n", hits);
+        CHECK(hits == 2, "retrigger restarts %d", hits);
+    }
+}
+
+static void testReverse()
+{
+    Buf ramp;
+    ramp.l.resize(20000);
+    ramp.r.resize(20000);
+    for (size_t i = 0; i < ramp.l.size(); ++i)
+        ramp.l[i] = ramp.r[i] = static_cast<float>(i) / 20000.0f;
+    Rig rig;
+    auto p = makeNote(ramp, 0.0, false);
+    rig.row(true, p, ft::kReverse, 0, 1, 0.0, false, 1);
+    CHECK(rig.out[10] > 0.9f, "reverse did not start at the end (%.3f)", rig.out[10]);
+    CHECK(rig.out[3000] < rig.out[10], "reverse is not descending");
+}
+
+static void testSampleOffset()
+{
+    Buf ramp;
+    ramp.l.resize(20000);
+    ramp.r.resize(20000);
+    for (size_t i = 0; i < ramp.l.size(); ++i)
+        ramp.l[i] = ramp.r[i] = static_cast<float>(i) / 20000.0f;
+    Rig rig;
+    rig.row(true, makeNote(ramp, 0.0, false), ft::kSampleOffset, 8, 0, 0.0, false, 1);   // 0x80 -> halfway
+    CHECK(rig.out[5] > 0.45f && rig.out[5] < 0.55f, "offset start %.3f", rig.out[5]);
+}
+
+static void testStretchThroughRowCommand()
+{
+    //  S28 (= 40/20 -> 2^2 = 4x) on a note; sound must continue well past the 0.5 s sample.
+    const auto sine = makeSine(330.0, 0.5);
+    Rig rig;
+    rig.row(true, makeNote(sine, 0.0, false), ft::kStretch, 2, 8, 0.0, false, 1);
+    rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 6);                 // 7 rows ~ 0.9 s... keep going
+    for (int i = 0; i < 8; ++i)
+        rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+    const size_t at = static_cast<size_t>(1.5 * kSR);
+    std::printf("S28 on a 0.5 s sample: level at 1.5 s = %.4f, %.1f Hz\n", rms(rig.out, at, at + 4000), dominantHz(rig.out, at, 12));
+    CHECK(rms(rig.out, at, at + 4000) > 0.05, "stretched note ended early");
+    CHECK(std::fabs(dominantHz(rig.out, at, 12) - 330.0) < 15.0, "stretched pitch wrong");
+}
+
+static void testStretchSwitchIsClickFree()
+{
+    const auto sine = makeSine(220.0, 3.0);
+    Rig rig;
+    rig.row(true, makeNote(sine), 0, 0, 0, 0.0, false, 3);
+    const size_t before = rig.out.size();
+    rig.row(false, ft::NoteParams {}, ft::kStretch, 3, 0, 0.0, false, 3);       // S30 -> 48 -> 5.3x
+    rig.row(false, ft::NoteParams {}, ft::kStretch, 0, 0, 0.0, false, 3);       // back to normal
+    double biggest = 0.0;
+    for (size_t i = before - 5; i + 1 < rig.out.size(); ++i)
+        biggest = std::max(biggest, static_cast<double>(std::fabs(rig.out[i + 1] - rig.out[i])));
+    std::printf("largest sample-to-sample step across stretch on/off: %.3f\n", biggest);
+    CHECK(biggest < 0.2, "stretch switch clicked (%.3f)", biggest);
+    CHECK(std::isfinite(biggest), "non-finite");
+}
+
+static void testGlide()
+{
+    const auto sine = makeSine(220.0, 3.0);
+    Rig rig;
+    rig.row(true, makeNote(sine), ft::kPitchSlide, 15, 0, 7.0, true, 2);        // 4 semis/tick -> reaches +7 quickly
+    const double hz = dominantHz(rig.out, rig.out.size() - 6000, 12);
+    std::printf("glide to +7: %.1f Hz (expect %.1f)\n", hz, 220.0 * std::exp2(7.0 / 12.0));
+    CHECK(std::fabs(hz - 220.0 * std::exp2(7.0 / 12.0)) < 12.0, "glide landed at %.1f", hz);
+}
+
+static void testCpuCost()
+{
+    const auto noise = makeNoise(3.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::Stretcher st[8];
+    for (auto& s : st) { s.allocate(); s.start(&tables, 14, noise.src(), 0, static_cast<int>(noise.l.size()), true, false, 0.0, 1.0, 11u); s.setStretch(20.0, false); }
+    const int frames = static_cast<int>(2.0 * kSR);
+    double sum = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < frames; ++i)
+        for (auto& s : st) { float l, r; s.render(l, r); sum += l; }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("8 stretchers, 2 s of audio: %.3f s of CPU (%.1f%% of real time)  [%g]\n", secs, secs / 2.0 * 100.0, sum);
+    CHECK(secs < 2.0, "stretching is slower than real time");
+}
+
+int main()
+{
+    testFftRoundTrip();
+    testStretchPreservesPitchAndLevel();
+    testStretchOnNoiseLevel();
+    testStretchLengthOneShot();
+    testFreeze();
+    testPitchCorrect();
+    testMonophonic();
+    testDelayAndCut();
+    testCutOnEmptyRowIsNoteOff();
+    testSlideChangesPitchAndStays();
+    testArpeggioUsesTicks();
+    testRollAndRetrigger();
+    testReverse();
+    testSampleOffset();
+    testStretchThroughRowCommand();
+    testStretchSwitchIsClickFree();
+    testGlide();
+    testCpuCost();
+
+    if (failures == 0)
+        std::printf("\nALL TESTS PASSED\n");
+    else
+        std::printf("\n%d CHECK(S) FAILED\n", failures);
+    return failures == 0 ? 0 : 1;
+}

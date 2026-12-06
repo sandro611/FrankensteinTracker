@@ -6,8 +6,12 @@ namespace
 // The six effects, as they appear in the command dropdown.
 juce::StringArray makeCommandNames()
 {
-    return { "---", "B Pitch Slide", "4 Vibrato", "0 Arpeggio",
-             "E Note Roll", "D Note Delay", "C Note Cut" };
+    //  Same order as FrankensteinAudioProcessor::Command: the list position IS the command number.
+    return { "---", "B Glide to Next Note", "4 Vibrato", "0 Arpeggio",
+             "E Note Roll", "D Note Delay", "C Note Cut / Off",
+             "1 Slide Up", "2 Slide Down", "7 Tremolo", "A Volume Slide",
+             "8 Pan", "9 Sample Offset", "R Retrigger", "F Reverse",
+             "S TIME STRETCH", "W Stretch Window", "L Track Level" };
 }
 
 //  Pattern and length names for the header dropdowns.
@@ -36,8 +40,10 @@ juce::String commandText(const FrankensteinAudioProcessor::CommandCell& cell)
     if (cell.command == FrankensteinAudioProcessor::CmdNone)
         return "---";
 
+    //  Letter, then one hex digit each for X and Y: S28, 4F3, C02.
     return juce::String::charToString(FrankensteinAudioProcessor::commandLetter(cell.command))
-         + hexByte(cell.valueX) + hexByte(cell.valueY);
+         + juce::String::toHexString(juce::jlimit(0, 15, cell.valueX)).toUpperCase()
+         + juce::String::toHexString(juce::jlimit(0, 15, cell.valueY)).toUpperCase();
 }
 
 //  Shared label styling, used all over the editor.
@@ -997,12 +1003,23 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         juce::String labelY = "VALUE Y";
         switch (command)
         {
-            case FrankensteinAudioProcessor::CmdPitchSlide: labelX = "SPEED";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdVibrato:    labelX = "SPEED";      labelY = "DEPTH";      break;
-            case FrankensteinAudioProcessor::CmdArpeggio:   labelX = "INTERVAL 1"; labelY = "INTERVAL 2"; break;
-            case FrankensteinAudioProcessor::CmdRoll:       labelX = "REPEATS";    labelY = "ROWS";       break;
-            case FrankensteinAudioProcessor::CmdDelay:      labelX = "TICKS";      labelY = "(unused)";   break;
-            case FrankensteinAudioProcessor::CmdCut:        labelX = "TICKS";      labelY = "(unused)";   break;
+            case FrankensteinAudioProcessor::CmdPitchSlide:  labelX = "SPEED";       labelY = "(unused)";    break;
+            case FrankensteinAudioProcessor::CmdVibrato:     labelX = "SPEED";       labelY = "DEPTH";       break;
+            case FrankensteinAudioProcessor::CmdArpeggio:    labelX = "+ SEMITONES"; labelY = "+ SEMITONES"; break;
+            case FrankensteinAudioProcessor::CmdRoll:        labelX = "REPEATS/ROW"; labelY = "ROWS";        break;
+            case FrankensteinAudioProcessor::CmdDelay:       labelX = "TICKS (0-5)"; labelY = "(unused)";    break;
+            case FrankensteinAudioProcessor::CmdCut:         labelX = "TICKS (0-5)"; labelY = "(unused)";    break;
+            case FrankensteinAudioProcessor::CmdSlideUp:     labelX = "SPEED HI";    labelY = "SPEED LO";    break;
+            case FrankensteinAudioProcessor::CmdSlideDown:   labelX = "SPEED HI";    labelY = "SPEED LO";    break;
+            case FrankensteinAudioProcessor::CmdTremolo:     labelX = "SPEED";       labelY = "DEPTH";       break;
+            case FrankensteinAudioProcessor::CmdVolumeSlide: labelX = "UP";          labelY = "DOWN";        break;
+            case FrankensteinAudioProcessor::CmdPan:         labelX = "PAN HI"; labelY = "PAN LO";   break;
+            case FrankensteinAudioProcessor::CmdSampleOffset:labelX = "OFFSET HI";   labelY = "OFFSET LO";   break;
+            case FrankensteinAudioProcessor::CmdRetrigger:   labelX = "EVERY TICKS"; labelY = "FADE/HIT";  break;
+            case FrankensteinAudioProcessor::CmdReverse:     labelX = "0/0 = FWD";   labelY = "ELSE = BACK"; break;
+            case FrankensteinAudioProcessor::CmdStretch:     labelX = "AMOUNT HI"; labelY = "AMOUNT LO"; break;
+            case FrankensteinAudioProcessor::CmdStretchWindow: labelX = "SIZE 0-4"; labelY = "(unused)"; break;
+            case FrankensteinAudioProcessor::CmdLevel:       labelX = "LEVEL HI";    labelY = "LEVEL LO";    break;
             default: break;
         }
         commandValueXLabel.setText(labelX, juce::dontSendNotification);
@@ -1651,11 +1668,16 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
             case '4': return FrankensteinAudioProcessor::CmdRoll;
             case '5': return FrankensteinAudioProcessor::CmdDelay;
             case '6': return FrankensteinAudioProcessor::CmdCut;
+            case '7': return FrankensteinAudioProcessor::CmdStretch;
+            case '8': return FrankensteinAudioProcessor::CmdRetrigger;
+            case '9': return FrankensteinAudioProcessor::CmdReverse;
             default:  return -1;
         }
     };
 
-    if (character >= '1' && character <= '6')
+    //  1-9 pick a command and write it to the line; the rest are in the list,
+    //  reachable with the up and down arrows.
+    if (character >= '1' && character <= '9')
     {
         const auto command = commandFromKey(character);
         if (command < 0)

@@ -1,0 +1,945 @@
+#pragma once
+
+//  TrackerEngine.h
+//
+//  The sample/effects engine, written without any JUCE types so it can be
+//  compiled and tested on its own (see Tests/engine_test.cpp).
+//
+//  Model
+//  -----
+//  * One TrackEngine per track. A track is MONOPHONIC: a new note fades the
+//    previous one out (the "ghost" voice) and takes over, like a classic
+//    tracker channel.
+//  * Time inside a line is measured in 6 TICKS. Tick effects (arpeggio, slides,
+//    retrigger, delay, cut) run on ticks; roll and the LFOs run per sample.
+//  * Some commands are PER ROW (vibrato, tremolo, arpeggio, slides, retrigger)
+//    and stop on the next row; their pitch/volume results stay.
+//  * Some are PERSISTENT per track (stretch, stretch window, reverse, level,
+//    pan) and stay until changed.
+//  * A command on a row WITHOUT a note acts on the note that is still playing.
+//
+//  Time stretching is Paul's Extreme Sound Stretch: take a window of the
+//  sample, keep the magnitudes of its spectrum, throw the phases away, resynth
+//  with overlap-add, and move the window through the sample far more slowly
+//  than the output advances.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace ft
+{
+constexpr int kTicksPerLine  = 6;
+constexpr int kMaxSlicePoints = 33;
+
+//  Command numbers. The first seven match the original six-effect engine, so
+//  saved projects and pattern files keep their meaning. Processor.h repeats
+//  these numbers and Processor.cpp static_asserts that they agree.
+enum CommandId
+{
+    kNone = 0,
+    kPitchSlide,      // 1  B xy  glide to the next note on the track, x speed
+    kVibrato,         // 2  4 xy  x speed, y depth
+    kArpeggio,        // 3  0 xy  root, +x, +y semitones on successive ticks
+    kRoll,            // 4  E xy  x repeats per row, for y rows
+    kDelay,           // 5  D x   start the note x ticks into the row
+    kCut,             // 6  C x   fade the note out x ticks into the row
+    kSlideUp,         // 7  1 xy  pitch up, xy / 32 semitones per tick
+    kSlideDown,       // 8  2 xy  pitch down
+    kTremolo,         // 9  7 xy  x speed, y depth
+    kVolumeSlide,     // 10 A xy  x up, y down, per tick
+    kPan,             // 11 8 xy  00 left, 80 centre, FF right
+    kSampleOffset,    // 12 9 xy  start xy/256 of the way into the slice
+    kRetrigger,       // 13 R xy  restart the note every x ticks, y fade per hit
+    kReverse,         // 14 F xy  00 forward, anything else backwards
+    kStretch,         // 15 S xy  time stretch. 00 off, FF freeze, else 2^(xy/20)
+    kStretchWindow,   // 16 W x   stretch window size 0 (46ms) .. 4 (740ms)
+    kLevel,           // 17 L xy  track level, FF = full
+    kNumCommands
+};
+
+struct SampleSource
+{
+    const float* left = nullptr;
+    const float* right = nullptr;
+    int frames = 0;
+    double sampleRate = 44100.0;
+};
+
+//  ------------------------------------------------------------------------
+//  FFT tables, built once and shared by every stretcher (read-only after).
+//  ------------------------------------------------------------------------
+class StretchTables
+{
+public:
+    static constexpr int kMinLog2 = 11;   // 2048
+    static constexpr int kMaxLog2 = 15;   // 32768
+    static constexpr int kNumSizes = kMaxLog2 - kMinLog2 + 1;
+
+    struct Size
+    {
+        int n = 0;
+        std::vector<float> window, cosT, sinT;
+        std::vector<int> rev;
+    };
+
+    void prepare()
+    {
+        if (ready)
+            return;
+
+        const double pi = 3.14159265358979323846;
+        for (int l = kMinLog2; l <= kMaxLog2; ++l)
+        {
+            auto& s = sizes[static_cast<size_t>(l - kMinLog2)];
+            const int n = 1 << l;
+            s.n = n;
+            s.window.resize(static_cast<size_t>(n));
+            s.cosT.resize(static_cast<size_t>(n / 2));
+            s.sinT.resize(static_cast<size_t>(n / 2));
+            s.rev.resize(static_cast<size_t>(n));
+
+            for (int i = 0; i < n; ++i)
+                s.window[static_cast<size_t>(i)] = static_cast<float>(std::sin(pi * (i + 0.5) / n));
+
+            for (int k = 0; k < n / 2; ++k)
+            {
+                s.cosT[static_cast<size_t>(k)] = static_cast<float>(std::cos(2.0 * pi * k / n));
+                s.sinT[static_cast<size_t>(k)] = static_cast<float>(-std::sin(2.0 * pi * k / n));
+            }
+
+            for (int i = 0; i < n; ++i)
+            {
+                int r = 0;
+                for (int b = 0; b < l; ++b)
+                    if (i & (1 << b))
+                        r |= 1 << (l - 1 - b);
+                s.rev[static_cast<size_t>(i)] = r;
+            }
+        }
+        ready = true;
+    }
+
+    const Size& size(int log2) const
+    {
+        return sizes[static_cast<size_t>(std::clamp(log2, kMinLog2, kMaxLog2) - kMinLog2)];
+    }
+
+    bool isReady() const { return ready; }
+
+private:
+    std::array<Size, kNumSizes> sizes;
+    bool ready = false;
+};
+
+inline void fftTransform(const StretchTables::Size& t, float* re, float* im, bool inverse)
+{
+    const int n = t.n;
+    for (int i = 0; i < n; ++i)
+    {
+        const int j = t.rev[static_cast<size_t>(i)];
+        if (j > i)
+        {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+
+    for (int len = 2; len <= n; len <<= 1)
+    {
+        const int half = len >> 1;
+        const int step = n / len;
+        for (int i = 0; i < n; i += len)
+        {
+            for (int k = 0; k < half; ++k)
+            {
+                const float wr = t.cosT[static_cast<size_t>(k * step)];
+                const float wi = inverse ? -t.sinT[static_cast<size_t>(k * step)]
+                                         :  t.sinT[static_cast<size_t>(k * step)];
+                const int a = i + k;
+                const int b = a + half;
+                const float tr = re[b] * wr - im[b] * wi;
+                const float ti = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+    }
+}
+
+//  ------------------------------------------------------------------------
+//  The stretcher. Streams stereo output one sample at a time.
+//  ------------------------------------------------------------------------
+class Stretcher
+{
+public:
+    //  Called from prepareToPlay, never from the audio thread.
+    void allocate()
+    {
+        const size_t maxN = static_cast<size_t>(1) << StretchTables::kMaxLog2;
+        for (size_t c = 0; c < 2; ++c)
+        {
+            re[c].assign(maxN, 0.0f);
+            im[c].assign(maxN, 0.0f);
+            outBuf[c].assign(maxN / 2, 0.0f);
+            tail[c].assign(maxN / 2, 0.0f);
+        }
+    }
+
+    bool isAllocated() const { return !re[0].empty(); }
+
+    void start(const StretchTables* t, int log2Size, const SampleSource& s, int regionStart, int regionEnd,
+               bool loopRegion, bool backwards, double startPosition, double readRate, uint32_t seedValue)
+    {
+        if (t == nullptr || !t->isReady() || !isAllocated() || regionEnd - regionStart < 2)
+        {
+            running = false;
+            finished = true;
+            return;
+        }
+
+        tables = t;
+        size = &t->size(log2Size);
+        n = size->n;
+        half = n / 2;
+        src = s;
+        rs = regionStart;
+        rend = regionEnd;
+        loop = loopRegion;
+        reverse = backwards;
+        pos = startPosition;
+        rate = readRate;
+        seed = seedValue | 1u;
+
+        for (size_t c = 0; c < 2; ++c)
+            std::fill(tail[c].begin(), tail[c].begin() + half, 0.0f);
+
+        outIndex = half;          // forces the first hop
+        exhausted = false;
+        finished = false;
+        running = true;
+    }
+
+    void stop() { running = false; }
+
+    void setStretch(double factor, bool freezeOn)
+    {
+        stretch = std::max(0.01, factor);
+        freeze = freezeOn;
+    }
+
+    void setRate(double r) { rate = r; }
+    void setReverse(bool r) { reverse = r; }
+
+    bool isRunning() const { return running; }
+    bool isFinished() const { return finished; }
+
+    //  Middle of the window the stretcher is currently drawing from.
+    double currentPosition() const
+    {
+        const double centre = pos + (reverse ? -1.0 : 1.0) * half * rate;
+        return std::clamp(centre, static_cast<double>(rs), static_cast<double>(std::max(rs, rend - 1)));
+    }
+
+    void render(float& l, float& r)
+    {
+        if (!running || finished)
+        {
+            l = r = 0.0f;
+            return;
+        }
+
+        if (outIndex >= half)
+            generateHop();
+
+        l = outBuf[0][static_cast<size_t>(outIndex)];
+        r = outBuf[1][static_cast<size_t>(outIndex)];
+
+        if (++outIndex >= half && exhausted)
+            finished = true;
+    }
+
+    //  Measured against white noise in the test: with sine windows the random
+    //  phase overlap-add comes out at 1/sqrt(2) of the input power.
+    static constexpr float kOutputGain = 1.41421356f;
+
+private:
+    float nextRandom()
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return static_cast<float>(seed & 0xFFFFFFu) / 16777216.0f;
+    }
+
+    float readAt(int channel, double index, bool& inside) const
+    {
+        const float* data = channel == 0 ? src.left : src.right;
+        const int len = rend - rs;
+        double rel = index - rs;
+
+        if (loop)
+        {
+            rel = std::fmod(rel, static_cast<double>(len));
+            if (rel < 0.0)
+                rel += len;
+        }
+        else if (rel < 0.0 || rel >= static_cast<double>(len))
+        {
+            return 0.0f;
+        }
+
+        inside = true;
+        int i0 = static_cast<int>(rel);
+        if (i0 >= len)
+            i0 = len - 1;
+        const float f = static_cast<float>(rel - i0);
+        int i1 = i0 + 1;
+        if (i1 >= len)
+            i1 = loop ? 0 : len - 1;
+        return data[rs + i0] * (1.0f - f) + data[rs + i1] * f;
+    }
+
+    void generateHop()
+    {
+        const double dir = reverse ? -1.0 : 1.0;
+        const double twoPi = 6.283185307179586;
+        bool inside = false;
+        const float* w = size->window.data();
+
+        for (size_t c = 0; c < 2; ++c)
+        {
+            float* R = re[c].data();
+            float* I = im[c].data();
+
+            for (int i = 0; i < n; ++i)
+            {
+                R[i] = readAt(static_cast<int>(c), pos + dir * static_cast<double>(i) * rate, inside) * w[i];
+                I[i] = 0.0f;
+            }
+
+            fftTransform(*size, R, I, false);
+
+            R[0] = std::sqrt(R[0] * R[0] + I[0] * I[0]);
+            I[0] = 0.0f;
+            R[half] = std::sqrt(R[half] * R[half] + I[half] * I[half]);
+            I[half] = 0.0f;
+
+            for (int k = 1; k < half; ++k)
+            {
+                const float m = std::sqrt(R[k] * R[k] + I[k] * I[k]);
+                const float ph = static_cast<float>(twoPi) * nextRandom();
+                R[k] = m * std::cos(ph);
+                I[k] = m * std::sin(ph);
+                R[n - k] = R[k];
+                I[n - k] = -I[k];
+            }
+
+            fftTransform(*size, R, I, true);
+
+            const float g = kOutputGain / static_cast<float>(n);
+            float* o = outBuf[c].data();
+            float* t = tail[c].data();
+            for (int i = 0; i < half; ++i)
+            {
+                o[i] = t[i] + R[i] * w[i] * g;
+                t[i] = R[half + i] * w[half + i] * g;
+            }
+        }
+
+        if (!loop && !inside)
+            exhausted = true;
+
+        if (!freeze)
+            pos += dir * static_cast<double>(half) * rate / stretch;
+
+        if (loop)
+        {
+            const double len = static_cast<double>(rend - rs);
+            double rel = std::fmod(pos - rs, len);
+            if (rel < 0.0)
+                rel += len;
+            pos = rs + rel;
+        }
+
+        outIndex = 0;
+    }
+
+    const StretchTables* tables = nullptr;
+    const StretchTables::Size* size = nullptr;
+    SampleSource src;
+    int rs = 0, rend = 0, n = 0, half = 0, outIndex = 0;
+    bool loop = false, reverse = false, running = false, finished = true, exhausted = false, freeze = false;
+    double pos = 0.0, rate = 1.0, stretch = 1.0;
+    uint32_t seed = 1u;
+    std::array<std::vector<float>, 2> re, im, outBuf, tail;
+};
+
+//  ------------------------------------------------------------------------
+//  Everything a note needs, gathered by the processor when a line begins.
+//  ------------------------------------------------------------------------
+struct NoteParams
+{
+    SampleSource src;
+    int regionStart = 0, regionEnd = 0;     // trim region (fades are measured against it)
+    int sliceStart = 0, sliceEnd = 0;       // the slice this note plays
+    float gain = 1.0f, fadeIn = 0.0f, fadeOut = 0.0f, velocity = 1.0f;
+    bool loop = true, reverse = false;
+    double pitchSemis = 0.0;                // semitones relative to the sample's own pitch
+    int startTick = 0;
+    double startFraction = 0.0;             // 9xy sample offset into the slice
+    double hostSampleRate = 44100.0;
+    std::array<float, kMaxSlicePoints> slicePoints {};
+    int slicePointCount = 2;
+};
+
+struct TrackState
+{
+    int stretch = 0;          // S: 0 off, 1..254 amount, 255 freeze
+    int window = 3;           // W: 0..4
+    bool reverse = false;     // F
+    float level = 1.0f;       // L / A
+    float panL = 1.0f, panR = 1.0f;
+
+    void setPan(float pan)    // -1 .. +1, equal power, centre = unity
+    {
+        const float p = std::clamp(pan, -1.0f, 1.0f);
+        const float angle = (p + 1.0f) * 0.78539816f;
+        panL = 1.41421356f * std::cos(angle);
+        panR = 1.41421356f * std::sin(angle);
+    }
+};
+
+inline double stretchFactorFor(int value)
+{
+    return std::exp2(static_cast<double>(value) / 20.0);
+}
+
+//  ------------------------------------------------------------------------
+//  One sounding note.
+//  ------------------------------------------------------------------------
+class Voice
+{
+public:
+    Stretcher st;
+
+    bool active = false;
+    bool started = false;
+    bool releasing = false;
+
+    void trigger(const NoteParams& p, const TrackState& ts, const StretchTables* t, uint32_t seed)
+    {
+        np = p;
+        tables = t;
+        stretchSeed = seed;
+
+        active = true;
+        started = p.startTick <= 0;
+        startTick = p.startTick;
+        releasing = false;
+        relGain = 1.0f;
+        relStep = 0.0f;
+
+        srRatio = p.src.sampleRate / std::max(1.0, p.hostSampleRate);
+        pitch = p.pitchSemis;
+        loop = p.loop;
+        backwards = p.reverse != ts.reverse;
+
+        clearRowEffects();
+        cutTick = -1;
+        rollEveryFrames = 0.0;
+        rollRowsLeft = 0;
+        rollCounter = 0.0;
+        retrigGain = 1.0f;
+        vibPhase = tremPhase = 0.0;
+
+        const double sliceLen = static_cast<double>(std::max(1, p.sliceEnd - p.sliceStart));
+        const double offset = std::clamp(p.startFraction, 0.0, 0.999) * sliceLen;
+        pos = backwards ? static_cast<double>(p.sliceEnd - 1) - offset
+                        : static_cast<double>(p.sliceStart) + offset;
+
+        directDone = false;
+        wS = 0.0f;
+        wTarget = 0.0f;
+        stretchValue = 0;
+        windowIndex = ts.window;
+        st.stop();
+
+        updateRate();
+        if (ts.stretch > 0)
+            setStretch(ts.stretch, ts.window, true);
+    }
+
+    //  Clears what lasts one row. Pitch and volume that effects already moved stay.
+    void beginRow()
+    {
+        if (!active)
+            return;
+        clearRowEffects();
+        cutTick = -1;
+        if (rollRowsLeft > 0 && --rollRowsLeft == 0)
+            rollEveryFrames = 0.0;
+    }
+
+    void beginRelease(int frames)
+    {
+        if (releasing || !active)
+            return;
+        releasing = true;
+        relGain = 1.0f;
+        relStep = 1.0f / static_cast<float>(std::max(1, frames));
+    }
+
+    void setReverse(bool r)
+    {
+        backwards = r;
+        st.setReverse(r);
+    }
+
+    void setStretch(int value, int window, bool immediate)
+    {
+        windowIndex = std::clamp(window, 0, StretchTables::kNumSizes - 1);
+
+        if (value <= 0)
+        {
+            stretchValue = 0;
+            if (wTarget > 0.5f || wS > 0.0f)
+            {
+                if (st.isRunning())
+                    pos = st.currentPosition();
+                directDone = false;
+                wTarget = 0.0f;
+                if (immediate)
+                {
+                    wS = 0.0f;
+                    st.stop();
+                }
+            }
+            return;
+        }
+
+        stretchValue = value;
+        const bool freezeOn = value >= 255;
+        st.setStretch(freezeOn ? 1.0 : stretchFactorFor(value), freezeOn);
+
+        if (wTarget < 0.5f)
+        {
+            beginStretch(pos);
+            wTarget = 1.0f;
+            if (immediate)
+                wS = 1.0f;
+        }
+    }
+
+    void applyCommand(int command, int x, int y, double framesPerLine, double glideTargetSemis, bool hasGlideTarget)
+    {
+        const int v = (x << 4) | y;
+        switch (command)
+        {
+            case kPitchSlide:
+                if (hasGlideTarget)
+                {
+                    glideActive = true;
+                    glideTarget = glideTargetSemis;
+                    glideStep = (x + 1) * 0.25;
+                }
+                break;
+            case kVibrato:
+                vibSpeed = x;
+                vibDepth = y;
+                break;
+            case kArpeggio:
+                arpX = x;
+                arpY = y;
+                break;
+            case kRoll:
+                rollEveryFrames = framesPerLine / static_cast<double>(std::max(1, x));
+                rollRowsLeft = std::max(1, y);
+                rollCounter = 0.0;
+                break;
+            case kCut:
+                cutTick = x;
+                break;
+            case kSlideUp:
+                slidePerTick = v / 32.0;
+                break;
+            case kSlideDown:
+                slidePerTick = -v / 32.0;
+                break;
+            case kTremolo:
+                tremSpeed = x;
+                tremDepth = y;
+                break;
+            case kRetrigger:
+                retrigEvery = std::max(0, x);
+                retrigDecay = 1.0f - static_cast<float>(y) / 16.0f;
+                break;
+            default:
+                break;
+        }
+    }
+
+    void tick(int t)
+    {
+        if (!active)
+            return;
+
+        if (!started)
+        {
+            if (t < startTick)
+                return;
+            started = true;
+        }
+
+        if (cutTick >= 0 && t >= cutTick && !releasing)
+            beginRelease(64);
+
+        if (arpX > 0 || arpY > 0)
+        {
+            const int phase = t % 3;
+            arpSemis = phase == 0 ? 0.0 : (phase == 1 ? arpX : arpY);
+        }
+        else
+        {
+            arpSemis = 0.0;
+        }
+
+        if (t > 0)
+        {
+            pitch += slidePerTick;
+            if (glideActive)
+            {
+                const double d = glideTarget - pitch;
+                if (std::fabs(d) <= glideStep)
+                {
+                    pitch = glideTarget;
+                    glideActive = false;
+                }
+                else
+                {
+                    pitch += d > 0.0 ? glideStep : -glideStep;
+                }
+            }
+
+            if (retrigEvery > 0 && t % retrigEvery == 0)
+                retrigger();
+        }
+    }
+
+    void render(float level, float panL, float panR, float& outL, float& outR)
+    {
+        if (!active || !started)
+            return;
+
+        float relG = 1.0f;
+        if (releasing)
+        {
+            relGain -= relStep;
+            if (relGain <= 0.0f)
+            {
+                active = false;
+                return;
+            }
+            relG = relGain;
+        }
+
+        const double hostRate = std::max(1.0, np.hostSampleRate);
+        double semis = pitch + arpSemis;
+        if (vibSpeed > 0 && vibDepth > 0)
+        {
+            semis += static_cast<double>(vibDepth) * 0.07 * std::sin(vibPhase);
+            vibPhase += 6.283185307179586 * (vibSpeed * 0.5) / hostRate;
+            if (vibPhase > 6.283185307179586)
+                vibPhase -= 6.283185307179586;
+        }
+        rate = std::clamp(srRatio * std::exp2(semis / 12.0), 1.0 / 32.0, 16.0);
+
+        float trem = 1.0f;
+        if (tremSpeed > 0 && tremDepth > 0)
+        {
+            trem = 1.0f - (static_cast<float>(tremDepth) / 15.0f)
+                              * (0.5f + 0.5f * static_cast<float>(std::sin(tremPhase)));
+            tremPhase += 6.283185307179586 * (tremSpeed * 0.5) / hostRate;
+            if (tremPhase > 6.283185307179586)
+                tremPhase -= 6.283185307179586;
+        }
+
+        if (rollEveryFrames > 0.0)
+        {
+            rollCounter += 1.0;
+            if (rollCounter >= rollEveryFrames)
+            {
+                rollCounter -= rollEveryFrames;
+                retrigger();
+            }
+        }
+
+        float dl = 0.0f, dr = 0.0f, sl = 0.0f, sr = 0.0f;
+
+        if (wS < 1.0f && !directDone)
+            renderDirect(dl, dr);
+
+        if (wS > 0.0f || wTarget > 0.5f)
+        {
+            st.setRate(rate);
+            st.render(sl, sr);
+        }
+
+        constexpr float xfStep = 1.0f / 512.0f;
+        if (wS < wTarget)
+            wS = std::min(wTarget, wS + xfStep);
+        else if (wS > wTarget)
+            wS = std::max(wTarget, wS - xfStep);
+
+        if (wTarget < 0.5f && wS <= 0.0f && st.isRunning())
+            st.stop();
+
+        const float outLeft = dl * (1.0f - wS) + sl * wS;
+        const float outRight = dr * (1.0f - wS) + sr * wS;
+
+        const float g = np.velocity * level * np.gain * retrigGain * trem * relG;
+        outL += outLeft * g * panL;
+        outR += outRight * g * panR;
+
+        if (wTarget < 0.5f && wS <= 0.0f && directDone)
+            active = false;
+        else if (wTarget > 0.5f && wS >= 1.0f && st.isFinished())
+            active = false;
+    }
+
+    double playhead() const
+    {
+        return (wTarget > 0.5f && st.isRunning()) ? st.currentPosition() : pos;
+    }
+
+    //  Slice index and 0..1 position inside it, for the waveform highlight.
+    void readout(int& slice, float& within) const
+    {
+        const double length = static_cast<double>(std::max(1, np.regionEnd - np.regionStart));
+        const float fraction = static_cast<float>(std::clamp((playhead() - np.regionStart) / length, 0.0, 1.0));
+
+        int found = 0;
+        for (int i = 1; i < np.slicePointCount; ++i)
+            if (fraction >= np.slicePoints[static_cast<size_t>(i - 1)])
+                found = i - 1;
+        found = std::clamp(found, 0, std::max(0, np.slicePointCount - 2));
+
+        const float a = np.slicePoints[static_cast<size_t>(found)];
+        const float b = np.slicePoints[static_cast<size_t>(found + 1)];
+        slice = found;
+        within = b > a ? std::clamp((fraction - a) / (b - a), 0.0f, 1.0f) : 0.0f;
+    }
+
+    double currentPitchSemis() const { return pitch; }
+    bool isStretching() const { return wTarget > 0.5f; }
+
+private:
+    void clearRowEffects()
+    {
+        arpX = arpY = 0;
+        arpSemis = 0.0;
+        vibSpeed = vibDepth = 0;
+        tremSpeed = tremDepth = 0;
+        slidePerTick = 0.0;
+        glideActive = false;
+        retrigEvery = 0;
+        retrigDecay = 1.0f;
+    }
+
+    void updateRate()
+    {
+        rate = std::clamp(srRatio * std::exp2((pitch + arpSemis) / 12.0), 1.0 / 32.0, 16.0);
+    }
+
+    void beginStretch(double fromPosition)
+    {
+        st.start(tables, StretchTables::kMinLog2 + windowIndex + (np.hostSampleRate >= 88000.0 ? 1 : 0),
+                 np.src, np.sliceStart, np.sliceEnd, loop, backwards, fromPosition, rate, stretchSeed);
+
+        const bool freezeOn = stretchValue >= 255;
+        st.setStretch(freezeOn ? 1.0 : stretchFactorFor(stretchValue), freezeOn);
+        stretchSeed = stretchSeed * 1664525u + 1013904223u;
+    }
+
+    void retrigger()
+    {
+        pos = backwards ? static_cast<double>(np.sliceEnd - 1) : static_cast<double>(np.sliceStart);
+        directDone = false;
+        retrigGain *= retrigDecay;
+        if (wTarget > 0.5f)
+            beginStretch(pos);
+    }
+
+    void renderDirect(float& l, float& r)
+    {
+        const int ss = np.sliceStart;
+        const int se = np.sliceEnd;
+        const int idx = std::clamp(static_cast<int>(pos), ss, se - 1);
+        const int next = std::min(idx + 1, se - 1);
+        const float f = static_cast<float>(pos - static_cast<double>(idx));
+
+        float fade = 1.0f;
+        const float fromStart = static_cast<float>(idx - np.regionStart);
+        const float toEnd = static_cast<float>(np.regionEnd - idx);
+        if (np.fadeIn > 0.0f && fromStart < np.fadeIn)
+            fade *= std::clamp(fromStart / np.fadeIn, 0.0f, 1.0f);
+        if (np.fadeOut > 0.0f && toEnd < np.fadeOut)
+            fade *= std::clamp(toEnd / np.fadeOut, 0.0f, 1.0f);
+
+        l = (np.src.left[idx] * (1.0f - f) + np.src.left[next] * f) * fade;
+        r = (np.src.right[idx] * (1.0f - f) + np.src.right[next] * f) * fade;
+
+        pos += backwards ? -rate : rate;
+
+        if (pos >= static_cast<double>(se) || pos < static_cast<double>(ss))
+        {
+            if (loop)
+            {
+                const double len = static_cast<double>(se - ss);
+                double rel = std::fmod(pos - ss, len);
+                if (rel < 0.0)
+                    rel += len;
+                pos = ss + rel;
+            }
+            else
+            {
+                directDone = true;
+            }
+        }
+    }
+
+    NoteParams np;
+    const StretchTables* tables = nullptr;
+    uint32_t stretchSeed = 1u;
+
+    double pos = 0.0, rate = 1.0, srRatio = 1.0, pitch = 0.0, arpSemis = 0.0;
+    bool loop = true, backwards = false, directDone = false;
+
+    int startTick = 0, cutTick = -1;
+    float relGain = 1.0f, relStep = 0.0f;
+
+    int stretchValue = 0, windowIndex = 3;
+    float wS = 0.0f, wTarget = 0.0f;
+
+    int arpX = 0, arpY = 0, vibSpeed = 0, vibDepth = 0, tremSpeed = 0, tremDepth = 0;
+    double slidePerTick = 0.0, glideTarget = 0.0, glideStep = 0.0, vibPhase = 0.0, tremPhase = 0.0;
+    bool glideActive = false;
+    int retrigEvery = 0;
+    float retrigDecay = 1.0f, retrigGain = 1.0f;
+    double rollEveryFrames = 0.0, rollCounter = 0.0;
+    int rollRowsLeft = 0;
+};
+
+//  ------------------------------------------------------------------------
+//  One track: persistent state, the sounding voice and the one fading out.
+//  ------------------------------------------------------------------------
+class TrackEngine
+{
+public:
+    TrackState ts;
+
+    void prepare(const StretchTables* t)
+    {
+        tables = t;
+        for (auto& v : voices)
+        {
+            if (!v.st.isAllocated())
+                v.st.allocate();
+            v.active = false;
+        }
+    }
+
+    void reset()
+    {
+        for (auto& v : voices)
+        {
+            v.active = false;
+            v.st.stop();
+        }
+        volumeSlide = 0.0f;
+    }
+
+    void cutCurrent()
+    {
+        current().beginRelease(128);
+    }
+
+    //  One row for this track. `hasNote` says whether `params` holds a new note.
+    void processRow(bool hasNote, NoteParams params, int command, int x, int y,
+                    double framesPerLine, double glideTargetSemis, bool hasGlideTarget)
+    {
+        const int v = (x << 4) | y;
+        current().beginRow();
+        volumeSlide = 0.0f;
+
+        switch (command)
+        {
+            case kStretch:       ts.stretch = v; break;
+            case kStretchWindow: ts.window = std::clamp(x, 0, StretchTables::kNumSizes - 1); break;
+            case kReverse:       ts.reverse = v != 0; break;
+            case kLevel:         ts.level = static_cast<float>(v) / 255.0f; break;
+            case kPan:           ts.setPan((static_cast<float>(v) - 128.0f) / 127.0f); break;
+            default: break;
+        }
+
+        if (hasNote)
+        {
+            if (command == kSampleOffset)
+                params.startFraction = static_cast<double>(v) / 256.0;
+            if (command == kDelay)
+                params.startTick = std::clamp(x, 0, kTicksPerLine - 1);
+
+            current().beginRelease(128);
+            index ^= 1;
+            current().trigger(params, ts, tables, seedCounter);
+            seedCounter = seedCounter * 1664525u + 1013904223u;
+        }
+
+        auto& voice = current();
+        if (!voice.active)
+            return;
+
+        if (!hasNote)
+        {
+            if (command == kStretch)
+                voice.setStretch(ts.stretch, ts.window, false);
+            else if (command == kReverse)
+                voice.setReverse(ts.reverse);
+        }
+
+        if (command == kVolumeSlide)
+            volumeSlide = static_cast<float>(x - y) / 64.0f;
+
+        voice.applyCommand(command, x, y, framesPerLine, glideTargetSemis, hasGlideTarget);
+    }
+
+    void tick(int t)
+    {
+        current().tick(t);
+        if (t > 0 && volumeSlide != 0.0f)
+            ts.level = std::clamp(ts.level + volumeSlide, 0.0f, 1.0f);
+    }
+
+    void render(float trackGain, float& l, float& r)
+    {
+        const float level = trackGain * ts.level;
+        for (auto& v : voices)
+            v.render(level, ts.panL, ts.panR, l, r);
+    }
+
+    Voice& current() { return voices[static_cast<size_t>(index)]; }
+    const Voice& current() const { return voices[static_cast<size_t>(index)]; }
+
+private:
+    std::array<Voice, 2> voices;
+    int index = 0;
+    float volumeSlide = 0.0f;
+    uint32_t seedCounter = 12345u;
+    const StretchTables* tables = nullptr;
+};
+
+}  // namespace ft

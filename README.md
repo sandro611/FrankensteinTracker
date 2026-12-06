@@ -3,24 +3,73 @@
 An eight-track, sample-based tracker instrument as an x64 VST3 plugin.
 
 Notes run down the screen, tracks run across, and each line carries a note, a
-slice, a velocity and one effect command. Effects are **per note** and timed
+slice, a velocity and one effect command. Effects are timed
 within the line, so a note can start late or stop early inside its own row.
 
-## The six effects
+## Effects
 
-| Command | Letter | What it does | Values |
+Each line is divided into **6 ticks**. Tick effects (arpeggio, slides, retrigger,
+delay, cut) run on those ticks; roll, vibrato and tremolo run per sample.
+Values are two hex digits, `x` then `y`, so `S28` is x=2, y=8.
+
+A track is **monophonic**: a new note fades the previous one out, like a
+tracker channel. A command on a line **without a note** acts on the note that
+is still sounding, so you can put slides, stretch or a cut on empty lines.
+`C00` on an empty line is a note-off.
+
+Per-line effects stop on the next line (their pitch and volume results stay).
+**Track** effects stay on the track until you change them.
+
+| Letter | Effect | Values | Lasts |
 |---|---|---|---|
-| Pitch Slide | `B` | Slides to the next note on the track | `x` speed |
-| Vibrato | `4` | Pitch modulation while the note sounds | `x` speed, `y` depth |
-| Arpeggio | `0` | Cycles root, +x, +y semitones | `x` first interval, `y` second |
-| Note Roll | `E` | Repeats the note | `x` repeats per row, `y` rows |
-| Note Delay | `D` | Starts the note part-way into the line | `x` ticks (0–5) |
-| Note Cut | `C` | Stops the note part-way into the line | `x` ticks (0–5) |
+| `S` | **Time stretch** (Paulstretch) | `xy` = amount: `00` off, `FF` freeze, otherwise `2^(xy/20)`. `14`=2×, `28`=4×, `3C`=8×, `50`=16×, `78`=64× | track |
+| `W` | Stretch window size | `x` 0 (46 ms, punchy) to 4 (740 ms, smooth) | track |
+| `0` | Arpeggio | root, `+x`, `+y` semitones, stepping each tick | line |
+| `1` | Slide up | `xy`/32 semitones per tick | line |
+| `2` | Slide down | `xy`/32 semitones per tick | line |
+| `B` | Glide to next note | `x` speed | line |
+| `4` | Vibrato | `x` speed, `y` depth | line |
+| `7` | Tremolo | `x` speed, `y` depth | line |
+| `A` | Volume slide | `x` up, `y` down, per tick | line |
+| `L` | Track level | `00`–`FF` | track |
+| `8` | Pan | `00` left, `80` centre, `FF` right | track |
+| `9` | Sample offset | start `xy`/256 of the way into the slice | note |
+| `R` | Retrigger | restart every `x` ticks, `y` fades each hit | line |
+| `E` | Note roll | `x` repeats per line, for `y` lines | `y` lines |
+| `D` | Note delay | `x` ticks (0–5) | note |
+| `C` | Note cut / off | `x` ticks (0–5) | line |
+| `F` | Reverse | `00` forward, anything else backwards | track |
 
-Each line is divided into **6 ticks**. Delay and cut are measured in those, so
-`D03` starts the note halfway through the row and `C02` stops it a third of the
-way in. This is why the engine has a tick clock per voice rather than a set of
-flags set at trigger time.
+### Time stretching
+
+`S` is Paul's Extreme Sound Stretch: the sound is cut into overlapping windows,
+each window's spectrum keeps its magnitudes but gets random phases, and the
+windows are put back together while the read position moves through the slice
+`xy`-times more slowly than the output. Pitch is unchanged, and the result
+turns into a smooth, evolving texture rather than a slowed-down copy.
+
+- Put `S28` on a line with a note to stretch that note and every later note on
+  the track, until an `S00`.
+- With **LOOP SLICE** on, the stretched sound runs until the next note or a
+  cut. With it off, the slice stretches once and ends.
+- `SFF` freezes the sound at its current spot, a held drone of that moment.
+- Changing `S` while a note plays crossfades between the stretched and normal
+  sound.
+- The note's pitch still applies, as does `F` for a backwards stretch.
+- Small windows (`W0`, `W1`) keep drums recognisable; large ones (`W3`, `W4`)
+  give the classic washed-out Paulstretch sound. Slides and vibrato on a
+  stretched note move in steps of one window.
+- Stretched notes smear their attack by half a window; that is part of the
+  sound.
+
+## Tests
+
+The engine (stretcher and effects) has no JUCE dependency and has its own
+tests:
+
+```
+g++ -std=c++17 -O2 -I Source Tests/engine_test.cpp -o engine_test && ./engine_test
+```
 
 ## Building on Windows
 

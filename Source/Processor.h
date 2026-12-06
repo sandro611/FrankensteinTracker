@@ -6,6 +6,7 @@
 #include <mutex>
 #include <memory>
 #include <vector>
+#include "TrackerEngine.h"
 
 //  FrankensteinTracker2
 //
@@ -19,23 +20,35 @@ public:
     static constexpr int channelCount   = 8;
     static constexpr int lineCount      = 128;
     static constexpr int patternCount   = 16;
-    static constexpr int voicesPerTrack = 4;
     static constexpr int maxSlices      = 32;
 
     //  Ticks per line. Effects that happen part-way through a row are measured
     //  in these, so 6 gives a usable spread without being fussy.
     static constexpr int ticksPerLine = 6;
 
-    //  The six per-note effects.
+    //  The effect commands. The numbers are saved in projects and pattern files,
+    //  so they only ever grow: the first six are the original effects. They
+    //  must match ft::CommandId in TrackerEngine.h (Processor.cpp checks this).
     enum Command
     {
         CmdNone = 0,
-        CmdPitchSlide,   // Bxy  slide to the next note on this track, x speed
-        CmdVibrato,      // 4xy  pitch modulation, x speed y depth
-        CmdArpeggio,     // 0xy  cycle x then y semitones while the note sounds
+        CmdPitchSlide,   // Bxy  glide to the next note on this track, x speed
+        CmdVibrato,      // 4xy  x speed, y depth
+        CmdArpeggio,     // 0xy  root, +x, +y semitones on successive ticks
         CmdRoll,         // Exy  repeat the note x times per row, for y rows
-        CmdDelay,        // Dxx  start the note x ticks into the line
-        CmdCut,          // Cxx  stop the note x ticks into the line
+        CmdDelay,        // Dx   start the note x ticks into the line
+        CmdCut,          // Cx   fade the note out x ticks into the line (on an empty line: note off)
+        CmdSlideUp,      // 1xy  pitch up, xy/32 semitones per tick
+        CmdSlideDown,    // 2xy  pitch down
+        CmdTremolo,      // 7xy  x speed, y depth
+        CmdVolumeSlide,  // Axy  x up, y down, per tick
+        CmdPan,          // 8xy  00 left, 80 centre, FF right
+        CmdSampleOffset, // 9xy  start xy/256 of the way into the slice
+        CmdRetrigger,    // Rxy  restart the note every x ticks, y fades each hit
+        CmdReverse,      // Fxy  00 forward, anything else backwards (stays on the track)
+        CmdStretch,      // Sxy  time stretch: 00 off, FF freeze, else 2^(xy/20) (stays on the track)
+        CmdStretchWindow,// Wx   stretch window 0 (46 ms) to 4 (740 ms) (stays on the track)
+        CmdLevel,        // Lxy  track level, FF full (stays on the track)
         numCommands
     };
 
@@ -182,64 +195,14 @@ public:
 private:
     struct Sample;
 
-    struct Voice
-    {
-        bool active = false;
-        Sample* sample = nullptr;
-        double position = 0.0;
-        int startSample = 0;
-        int endSample = 0;
-        double playbackRate = 1.0;
-        float velocity = 1.0f;
-
-        int settingsStart = 0;
-        int settingsEnd = 0;
-        float settingsGain = 1.0f;
-        float settingsFadeIn = 0.0f;
-        float settingsFadeOut = 0.0f;
-        bool settingsLoop = true;
-
-        bool sourceFinished = false;
-
-        //  ---- timing within the line ----
-        //  Every effect is measured against this, which is what makes delay and
-        //  cut possible: the voice knows how far into its own row it is.
-        int tick = 0;
-        int startTick = 0;      // delay: do not sound before this
-        int cutTick = -1;       // cut: stop at this, -1 for "no cut"
-        int framesPerTick = 1;  // how long one tick of this line lasts
-
-        //  ---- per-note effect state ----
-        double basePlaybackRate = 1.0;
-        double glideTarget = 0.0;
-        double glideSpeed = 0.0;
-
-        int vibratoSpeed = 0, vibratoDepth = 0;
-        double modulationPhase = 0.0;
-
-        int arpX = 0, arpY = 0, arpPhase = 0;
-
-        int rollRate = 0, rollRows = 0, rollCount = 0;
-        int rollStartFrame = 0;
-
-        //  Slice mapping for the waveform highlight.
-        std::array<float, maxSlices + 1> settingsSlicePoints {};
-        int settingsSlicePointCount = 2;
-        int playingSliceOut = -1;
-        float playingPositionOut = 0.0f;
-        bool publishReadout = false;
-    };
-
     using Track = std::array<Cell, lineCount>;
     using Pattern = std::array<Track, channelCount>;
     using PatternBank = std::array<Pattern, patternCount>;
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void initialiseEmptyPatterns();
-    void beginLine(int absoluteLine, int sampleOffset, juce::MidiBuffer& outputMidi, int framesUntilNextLine);
+    void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
-    void applyCommand(Voice& voice, const CommandCell& command);
-    void renderVoice(Voice& voice, float trackGain, float& left, float& right);
 
     static int lineForPpq(double ppq);
     static double ppqForLine(int line);
@@ -249,8 +212,12 @@ private:
 
     mutable juce::SpinLock patternLock;
     PatternBank patternBank {};
-    std::array<std::array<Voice, voicesPerTrack>, channelCount> voices {};
-    std::array<int, channelCount> voiceCursors {};
+    //  The sample engine: one TrackEngine per track, all sharing the stretch tables.
+    ft::StretchTables stretchTables;
+    std::array<ft::TrackEngine, channelCount> engines;
+    double lineClock = 0.0;      // samples since the current line began
+    int tickIndex = 0;           // last tick fired in the current line
+    bool lineActive = false;     // a line has begun since transport started
     std::array<int, channelCount> activeMidiNotes {};
     std::atomic<int> playingLine { -1 };
 
