@@ -945,6 +945,9 @@ void FrankensteinAudioProcessor::setSampleSettings(int channel, SampleSettings s
     settings.gain = juce::jlimit(0.0f, 4.0f, settings.gain);
     settings.tuneSemitones = juce::jlimit(-24, 24, settings.tuneSemitones);
     settings.tuneCents = juce::jlimit(-100, 100, settings.tuneCents);
+    settings.timeMode = juce::jlimit(0, 2, settings.timeMode);
+    settings.fitLines = juce::jlimit(0, 256, settings.fitLines);
+    settings.sampleBpm = juce::jlimit(0.0f, 400.0f, settings.sampleBpm);
     settings.slicePointCount = juce::jlimit(2, maxSlices + 1, settings.slicePointCount);
     for (int i = 0; i < settings.slicePointCount; ++i)
         settings.slicePoints[static_cast<size_t>(i)] = juce::jlimit(0.0f, 1.0f, settings.slicePoints[static_cast<size_t>(i)]);
@@ -1129,6 +1132,9 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
                 params.hostSampleRate = preparedSampleRate;
                 params.pitchSemis = static_cast<double>(cell.note - 60 + settings.tuneSemitones)
                                   + static_cast<double>(settings.tuneCents) / 100.0;
+                params.timeMode = settings.timeMode;
+                params.fitLines = settings.fitLines > 0 ? settings.fitLines : length;
+                params.sampleBpm = static_cast<double>(settings.sampleBpm);
                 params.slicePoints = settings.slicePoints;
                 params.slicePointCount = settings.slicePointCount;
                 hasNote = true;
@@ -1164,6 +1170,7 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
         extras.e3 = cell.command.extra3;
         extras.e4 = cell.command.extra4;
 
+        engine.setTiming(framesPerLine);
         engine.processRow(hasNote, params, command, x, y, extras, framesPerLine, glideTarget, hasGlide);
         engine.tick(0);
     }
@@ -1236,6 +1243,8 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         }
     }
 
+    lastBpm.store(bpm, std::memory_order_relaxed);
+
     if (!running || bpm <= 0.0)
     {
         stopVoices(generatedMidi);
@@ -1257,6 +1266,10 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     const auto framesPerLine = samplesPerQuarter / linesPerQuarter;
     const auto framesPerTick = framesPerLine / static_cast<double>(ft::kTicksPerLine);
+
+    // A time-synced sample reads this every sample, so a tempo change reaches it at once.
+    for (auto& engine : engines)
+        engine.setTiming(framesPerLine);
 
     int sampleIndex = 0;
     while (sampleIndex < sampleCount)
@@ -1394,6 +1407,9 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
         track.setProperty("loopSlices", settings.loopSlices, nullptr);
         track.setProperty("tuneSemitones", settings.tuneSemitones, nullptr);
         track.setProperty("tuneCents", settings.tuneCents, nullptr);
+        track.setProperty("timeMode", settings.timeMode, nullptr);
+        track.setProperty("fitLines", settings.fitLines, nullptr);
+        track.setProperty("sampleBpm", settings.sampleBpm, nullptr);
         track.setProperty("sliceCount", settings.slicePointCount, nullptr);
 
         juce::String slicePoints;
@@ -1522,6 +1538,9 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         settings.loopSlices = static_cast<bool>(track.getProperty("loopSlices"));
         settings.tuneSemitones = static_cast<int>(track.getProperty("tuneSemitones"));
         settings.tuneCents = static_cast<int>(track.getProperty("tuneCents"));
+        settings.timeMode = static_cast<int>(track.getProperty("timeMode"));      // missing in old projects: 0
+        settings.fitLines = static_cast<int>(track.getProperty("fitLines"));
+        settings.sampleBpm = static_cast<float>(static_cast<double>(track.getProperty("sampleBpm")));
 
         settings.slicePointCount = juce::jlimit(2, maxSlices + 1, static_cast<int>(track.getProperty("sliceCount")));
 

@@ -87,6 +87,16 @@ public:
         int tuneSemitones = 0;
         int tuneCents = 0;
 
+        //  How the sample is played in time.
+        //    0  original speed: pitch and tempo move together (like a record)
+        //    1  keep tempo: pitch changes, the speed does not. With a sample BPM the
+        //       sample follows the project tempo as well
+        //    2  fit to lines: the sample region is stretched to last `fitLines` lines
+        //       (0 = the whole pattern), whatever the pitch and tempo
+        int timeMode = 0;
+        int fitLines = 0;
+        float sampleBpm = 0.0f;
+
         std::array<float, maxSlices + 1> slicePoints {};
         int slicePointCount = 2;
     };
@@ -219,6 +229,18 @@ private:
     void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
     bool isTrackAudible(int channel) const;
+
+public:
+    //  Frames in one line at the project tempo (the host's, or the plugin's own), as of the
+    //  last block. 0 before the first block has run.
+    double getFramesPerLine() const
+    {
+        const auto bpm = lastBpm.load(std::memory_order_relaxed);
+        return bpm > 0.0 ? getSampleRate() * 60.0 / (bpm * 4.0) : 0.0;
+    }
+
+private:
+    std::atomic<double> lastBpm { 0.0 };
 
     static int lineForPpq(double ppq);
     static double ppqForLine(int line);

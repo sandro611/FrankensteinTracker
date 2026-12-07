@@ -163,6 +163,7 @@ private:
     void refreshEverythingFromProcessor();
     void refreshCommandPanel();
     void commitCommand();
+    void updateTimeControls();
     void applyAlwaysOnTop();
     void captureBaseColours();
 
@@ -271,6 +272,10 @@ private:
     juce::Label fadeOutLabel;
     juce::Label gainLabel;
     juce::Label tuneLabel;
+    juce::ComboBox timeModeBox;
+    juce::Slider fitLinesSlider, sampleBpmSlider;
+    juce::TextButton fitAutoButton;
+    juce::Label timeModeLabel, fitLinesLabel, sampleBpmLabel;
 
     std::array<juce::Label, FrankensteinAudioProcessor::channelCount> trackLabels;
     std::array<juce::Slider, FrankensteinAudioProcessor::channelCount> trackGains;

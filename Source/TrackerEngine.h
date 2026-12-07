@@ -36,6 +36,7 @@ namespace ft
 {
 constexpr int kTicksPerLine  = 6;
 constexpr int kMaxSlicePoints = 33;
+constexpr double kLinesPerBeat = 4.0;   // matches the processor: 4 lines per quarter note
 
 //  Command numbers. The first seven match the original six-effect engine, so
 //  saved projects and pattern files keep their meaning. Processor.h repeats
@@ -455,6 +456,243 @@ private:
 };
 
 //  ------------------------------------------------------------------------
+//  The warper: changes tempo and pitch separately.
+//
+//  Stage one is WSOLA, a time-domain stretcher. It lays short overlapping grains
+//  of the sample end to end, moving the read position through the sample at the
+//  speed you want, and nudges each grain a little so its waveform lines up with
+//  the one before (found by correlation). That keeps drums and loops tight, and
+//  it is transparent when the speed is unchanged.
+//
+//  Stage two resamples the stretched signal. The pitch change lives here, and
+//  stage one is told to read the source slower or faster to make up for it, so
+//  the two together give the tempo you asked for at the pitch you asked for.
+//  ------------------------------------------------------------------------
+class Warper
+{
+public:
+    static constexpr int kGrain = 2048;
+    static constexpr int kHop = kGrain / 2;
+    static constexpr int kRing = 8192;
+
+    void allocate()
+    {
+        window.resize(kGrain);
+        for (int i = 0; i < kGrain; ++i)
+            window[static_cast<size_t>(i)] = 0.5f - 0.5f * static_cast<float>(std::cos(6.283185307179586 * i / kGrain));
+
+        for (size_t c = 0; c < 2; ++c)
+        {
+            ring[c].assign(kRing, 0.0f);
+            tail[c].assign(kHop, 0.0f);
+            grain[c].assign(kGrain, 0.0f);
+        }
+    }
+
+    bool isAllocated() const { return !window.empty(); }
+
+    void start(const SampleSource& s, int regionStart, int regionEnd, bool loopRegion, bool backwards, double startPos)
+    {
+        src = s;
+        rs = regionStart;
+        re = std::max(regionStart + 1, regionEnd);
+        loop = loopRegion;
+        dir = backwards ? -1 : 1;
+        nominal = startPos;
+        first = true;
+        ringWrite = 0;
+        readPos = 0.0;
+        endIndex = -1;
+        finished = !isAllocated();
+        prevChosen = 0;
+
+        for (size_t c = 0; c < 2; ++c)
+            std::fill(tail[c].begin(), tail[c].end(), 0.0f);
+    }
+
+    bool isFinished() const { return finished; }
+    double position() const { return nominal; }
+
+    //  rate  = how many stage-one samples one output sample consumes (the pitch ratio,
+    //          including the sample-rate difference).
+    //  speed = how many source frames each stage-one sample advances through the sample.
+    void render(float& l, float& r, double rate, double speed)
+    {
+        if (finished || !isAllocated())
+        {
+            l = r = 0.0f;
+            return;
+        }
+
+        const auto base = static_cast<long>(std::floor(readPos));
+        while (endIndex < 0 && ringWrite < base + 3)
+            generateHop(speed);
+
+        const auto f = static_cast<float>(readPos - static_cast<double>(base));
+        l = cubic(0, base, f);
+        r = cubic(1, base, f);
+
+        readPos += rate;
+        if (endIndex >= 0 && readPos >= static_cast<double>(endIndex))
+            finished = true;
+    }
+
+private:
+    float readRing(size_t c, long index) const
+    {
+        if (index < 0 || index >= ringWrite)
+            return 0.0f;
+        return ring[c][static_cast<size_t>(index) & (kRing - 1)];
+    }
+
+    float cubic(size_t c, long base, float f) const
+    {
+        const float y0 = readRing(c, base - 1);
+        const float y1 = readRing(c, base);
+        const float y2 = readRing(c, base + 1);
+        const float y3 = readRing(c, base + 2);
+        const float c1 = 0.5f * (y2 - y0);
+        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * f + c2) * f + c1) * f + y1;
+    }
+
+    //  An index into the sample. Outside the region is silence, or wraps if looping.
+    bool resolve(long& index) const
+    {
+        if (loop)
+        {
+            const long len = re - rs;
+            long rel = (index - rs) % len;
+            if (rel < 0)
+                rel += len;
+            index = rs + rel;
+            return true;
+        }
+        return index >= rs && index < re;
+    }
+
+    float monoAt(long index) const
+    {
+        if (!resolve(index))
+            return 0.0f;
+        return 0.5f * (src.left[index] + src.right[index]);
+    }
+
+    //  Where, near `nominalIndex`, does the sample best continue the waveform that
+    //  was already playing (the part of the previous grain starting at `target`)?
+    long findBestStart(long nominalIndex, long target) const
+    {
+        constexpr int refCount = kHop / 4;
+        std::array<float, refCount> ref {};
+        for (int j = 0; j < refCount; ++j)
+            ref[static_cast<size_t>(j)] = monoAt(target + static_cast<long>(dir) * 4 * j);
+
+        const auto score = [&](long candidate)
+        {
+            double dot = 0.0, energy = 1.0e-9;
+            for (int j = 0; j < refCount; ++j)
+            {
+                const double v = monoAt(candidate + static_cast<long>(dir) * 4 * j);
+                dot += v * ref[static_cast<size_t>(j)];
+                energy += v * v;
+            }
+            return dot / std::sqrt(energy);
+        };
+
+        long best = nominalIndex;
+        double bestScore = -1.0e30;
+        for (int k = -64; k <= 64; ++k)
+        {
+            const long candidate = nominalIndex + 8L * k;
+            const double s = score(candidate);
+            if (s > bestScore)
+            {
+                bestScore = s;
+                best = candidate;
+            }
+        }
+
+        const long coarse = best;
+        for (int d = -7; d <= 7; ++d)
+        {
+            if (d == 0)
+                continue;
+            const double s = score(coarse + d);
+            if (s > bestScore)
+            {
+                bestScore = s;
+                best = coarse + d;
+            }
+        }
+        return best;
+    }
+
+    void generateHop(double speed)
+    {
+        const auto nominalIndex = static_cast<long>(std::lround(nominal));
+        long chosen = nominalIndex;
+        if (!first)
+            chosen = findBestStart(nominalIndex, prevChosen + static_cast<long>(dir) * kHop);
+
+        const bool grainInside = loop || (dir > 0 ? chosen < re : chosen >= rs);
+
+        for (int i = 0; i < kGrain; ++i)
+        {
+            long index = chosen + static_cast<long>(dir) * i;
+            float l = 0.0f, r = 0.0f;
+            if (resolve(index))
+            {
+                l = src.left[index];
+                r = src.right[index];
+            }
+
+            //  The very first grain keeps its start untouched, so a note begins with its attack.
+            const float w = (first && i < kHop) ? 1.0f : window[static_cast<size_t>(i)];
+            grain[0][static_cast<size_t>(i)] = l * w;
+            grain[1][static_cast<size_t>(i)] = r * w;
+        }
+
+        for (size_t c = 0; c < 2; ++c)
+        {
+            for (int i = 0; i < kHop; ++i)
+                ring[c][static_cast<size_t>(ringWrite + i) & (kRing - 1)] = tail[c][static_cast<size_t>(i)] + grain[c][static_cast<size_t>(i)];
+            for (int i = 0; i < kHop; ++i)
+                tail[c][static_cast<size_t>(i)] = grain[c][static_cast<size_t>(kHop + i)];
+        }
+
+        ringWrite += kHop;
+        prevChosen = chosen;
+        first = false;
+        nominal += static_cast<double>(dir) * kHop * speed;
+
+        if (loop)
+        {
+            const double len = static_cast<double>(re - rs);
+            double rel = std::fmod(nominal - rs, len);
+            if (rel < 0.0)
+                rel += len;
+            nominal = rs + rel;
+
+            long wrapped = prevChosen;
+            resolve(wrapped);
+            prevChosen = wrapped;
+        }
+
+        if (!grainInside && endIndex < 0)
+            endIndex = ringWrite;
+    }
+
+    SampleSource src;
+    int rs = 0, re = 1, dir = 1;
+    bool loop = true, first = true, finished = true;
+    double nominal = 0.0, readPos = 0.0;
+    long ringWrite = 0, endIndex = -1, prevChosen = 0;
+    std::vector<float> window;
+    std::array<std::vector<float>, 2> ring, tail, grain;
+};
+
+//  ------------------------------------------------------------------------
 //  Everything a note needs, gathered by the processor when a line begins.
 //  ------------------------------------------------------------------------
 struct NoteParams
@@ -467,6 +705,9 @@ struct NoteParams
     double pitchSemis = 0.0;                // semitones relative to the sample's own pitch
     int startTick = 0;
     double startFraction = 0.0;             // 9xy sample offset into the slice
+    int timeMode = 0;                       // 0 original speed (pitch changes tempo), 1 keep tempo, 2 fit to lines
+    int fitLines = 16;                      // time mode 2: lines the whole sample region lasts
+    double sampleBpm = 0.0;                 // time mode 1: tempo the sample was made at (0 = play at its own speed)
     double hostSampleRate = 44100.0;
     std::array<float, kMaxSlicePoints> slicePoints {};
     int slicePointCount = 2;
@@ -511,6 +752,8 @@ class Voice
 {
 public:
     Stretcher st;
+    Warper warp;
+    double framesPerLine = 5512.5;
 
     bool active = false;
     bool started = false;
@@ -553,6 +796,8 @@ public:
                         : static_cast<double>(p.sliceStart) + offset;
 
         directDone = false;
+        if (np.timeMode != 0)
+            restartWarp(pos);
         wS = 0.0f;
         wTarget = 0.0f;
         stretchValue = 0;
@@ -588,6 +833,8 @@ public:
     {
         backwards = r;
         st.setReverse(r);
+        if (np.timeMode != 0 && wTarget < 0.5f)
+            restartWarp(pos);
     }
 
     void setLevel(float v) { level = std::clamp(v, 0.0f, 1.0f); }
@@ -615,6 +862,8 @@ public:
                 if (st.isRunning())
                     pos = st.currentPosition();
                 directDone = false;
+                if (np.timeMode != 0)
+                    restartWarp(pos);
                 wTarget = 0.0f;
                 if (immediate)
                 {
@@ -805,7 +1054,12 @@ public:
         float dl = 0.0f, dr = 0.0f, sl = 0.0f, sr = 0.0f;
 
         if (wS < 1.0f && !directDone)
-            renderDirect(dl, dr);
+        {
+            if (np.timeMode != 0)
+                renderWarp(dl, dr);
+            else
+                renderDirect(dl, dr);
+        }
 
         if (wS > 0.0f || wTarget > 0.5f)
         {
@@ -917,9 +1171,59 @@ private:
     {
         pos = backwards ? static_cast<double>(np.sliceEnd - 1) : static_cast<double>(np.sliceStart);
         directDone = false;
+        if (np.timeMode != 0)
+            restartWarp(pos);
         retrigGain *= retrigDecay;
         if (wTarget > 0.5f)
             beginStretch(pos);
+    }
+
+    void restartWarp(double from)
+    {
+        if (!warp.isAllocated())
+            return;
+        warp.start(np.src, np.sliceStart, np.sliceEnd, loop, backwards, from);
+    }
+
+    //  Level of the trim fades at a position in the sample.
+    float trimFade(int idx) const
+    {
+        float fade = 1.0f;
+        const float fromStart = static_cast<float>(idx - np.regionStart);
+        const float toEnd = static_cast<float>(np.regionEnd - idx);
+        if (np.fadeIn > 0.0f && fromStart < np.fadeIn)
+            fade *= std::clamp(fromStart / np.fadeIn, 0.0f, 1.0f);
+        if (np.fadeOut > 0.0f && toEnd < np.fadeOut)
+            fade *= std::clamp(toEnd / np.fadeOut, 0.0f, 1.0f);
+        return fade;
+    }
+
+    //  Plays the sample at the tempo the project asks for, whatever the pitch.
+    void renderWarp(float& l, float& r)
+    {
+        //  t = how many source frames the sample should advance per output frame.
+        double t;
+        if (np.timeMode == 2)
+        {
+            const double lines = static_cast<double>(std::max(1, np.fitLines));
+            t = static_cast<double>(std::max(1, np.regionEnd - np.regionStart)) / (lines * std::max(1.0, framesPerLine));
+        }
+        else
+        {
+            const double hostBpm = 60.0 * np.hostSampleRate / (kLinesPerBeat * std::max(1.0, framesPerLine));
+            t = srRatio * (np.sampleBpm > 0.0 ? hostBpm / np.sampleBpm : 1.0);
+        }
+
+        const double speed = std::clamp(t / rate, 0.02, 32.0);
+        warp.render(l, r, rate, speed);
+
+        pos = warp.position();
+        const float fade = trimFade(std::clamp(static_cast<int>(pos), np.sliceStart, np.sliceEnd - 1));
+        l *= fade;
+        r *= fade;
+
+        if (warp.isFinished())
+            directDone = true;
     }
 
     void renderDirect(float& l, float& r)
@@ -1000,6 +1304,8 @@ public:
         {
             if (!v.st.isAllocated())
                 v.st.allocate();
+            if (!v.warp.isAllocated())
+                v.warp.allocate();
             v.active = false;
         }
     }
@@ -1013,6 +1319,13 @@ public:
         }
         volumeSlide = 0.0f;
         ts = TrackState();
+    }
+
+    //  Tells both voices how long a line is right now, so a time-synced sample follows tempo changes.
+    void setTiming(double framesPerLine)
+    {
+        for (auto& v : voices)
+            v.framesPerLine = framesPerLine;
     }
 
     void cutCurrent()

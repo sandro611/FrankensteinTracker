@@ -6,6 +6,35 @@ Notes run down the screen, tracks run across, and each line carries a note, a
 slice, a velocity and one effect command. Effects are timed
 within the line, so a note can start late or stop early inside its own row.
 
+## Time and pitch
+
+Each track's sample has a **TIME** mode (the row under the sample controls):
+
+- **Original speed** (the default, and how older projects play): pitch and speed move
+  together, like a record. Pitch a sample down and it also slows down.
+- **Keep tempo**: pitch changes, the speed does not. Set **SAMPLE BPM** to the tempo
+  the sample was made at and it follows the project tempo too (the host's, or the
+  plugin's own), so a 120 bpm loop plays in time at 90 or 140. 0 = it just plays at
+  its own speed.
+- **Fit to lines**: the whole sample region is stretched to last **FIT TO LINES**
+  lines (0 = the length of the pattern), at any pitch, and it keeps following the
+  tempo. A two-bar loop set to 32 lines always spans exactly 32 lines.
+
+**AUTO** works out the number of lines (or, in Keep tempo, the sample BPM) that matches
+the sample's length at the current tempo. Loops are rounded to whole beats.
+
+How it works: a time-domain stretcher (WSOLA) lays short overlapping grains of the
+sample end to end at the speed the tempo asks for, nudging each one so the waveform
+lines up with the last, which keeps drums and loops tight. A resampler then applies
+the pitch, and the stretcher compensates, so tempo and pitch are set independently.
+Unchanged, it passes the sound through as it is. Stretching a long way (beyond about
+half or double speed) or pitching a long way gets noticeably more processed, and on
+sustained tones it can sound slightly warbly; for extreme smearing use `S` instead.
+
+Everything that moves pitch (the note, TUNE, slides, glide, arpeggio, vibrato, roll
+pitch steps) changes pitch only in the two warped modes. `S` (time stretch) works on
+top of them, and while it is on it sets the speed itself.
+
 ## Effects
 
 Each line is divided into **6 ticks**. Tick effects (arpeggio, slides, retrigger,

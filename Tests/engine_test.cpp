@@ -124,6 +124,7 @@ struct Rig
     void row(bool hasNote, const ft::NoteParams& p, int cmd = 0, int x = 0, int y = 0,
              double glideTarget = 0.0, bool hasGlide = false, int lines = 1)
     {
+        track.setTiming(framesPerLine);
         track.processRow(hasNote, p, cmd, x, y, extras, framesPerLine, glideTarget, hasGlide);
         extras = ft::CommandExtras();
         track.tick(0);
@@ -613,6 +614,127 @@ static void testStretchMonoAndBlur()
     }
 }
 
+//  How long, in seconds, does a note keep sounding?
+static double soundingSeconds(const std::vector<float>& out)
+{
+    size_t last = 0;
+    for (size_t i = 0; i < out.size(); ++i)
+        if (std::fabs(out[i]) > 2e-3f) last = i;
+    return static_cast<double>(last) / kSR;
+}
+
+static void testKeepTempoPitchShift()
+{
+    const auto sine = makeSine(220.0, 2.0);
+    struct Case { double semis; int mode; const char* name; };
+    for (const auto& c : { Case { 12.0, 0, "varispeed +12" }, Case { 12.0, 1, "keep tempo +12" },
+                           Case { -12.0, 0, "varispeed -12" }, Case { -12.0, 1, "keep tempo -12" } })
+    {
+        Rig rig;
+        auto n = makeNote(sine, c.semis, false);
+        n.timeMode = c.mode;
+        rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+        for (int i = 0; i < 40; ++i)
+            rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+
+        const double seconds = soundingSeconds(rig.out);
+        const double hz = dominantHz(rig.out, static_cast<size_t>(0.4 * kSR), 13);
+        const double expectHz = 220.0 * std::exp2(c.semis / 12.0);
+        std::printf("%-16s sample lasts %.2f s, pitch %.0f Hz (expect %.0f)\n", c.name, seconds, hz, expectHz);
+
+        if (c.mode == 1)
+            CHECK(seconds > 1.85 && seconds < 2.3, "%s: length changed to %.2f s", c.name, seconds);
+        CHECK(std::fabs(hz - expectHz) < expectHz * 0.06, "%s: pitch %.0f Hz", c.name, hz);
+    }
+}
+
+static void testFitToLines()
+{
+    const auto sine = makeSine(220.0, 1.0);              // 1 s long
+    Rig rig;
+    auto n = makeNote(sine, 0.0, false);
+    n.timeMode = 2;
+    n.fitLines = 16;                                      // 16 lines of 5512.5 frames = 2 s
+    rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+    for (int i = 0; i < 30; ++i)
+        rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+    const double seconds = soundingSeconds(rig.out);
+    const double hz = dominantHz(rig.out, static_cast<size_t>(0.5 * kSR), 13);
+    std::printf("fit 1 s sample to 16 lines: lasts %.2f s (expect 2.0), pitch %.0f Hz (expect 220)\n", seconds, hz);
+    CHECK(seconds > 1.85 && seconds < 2.2, "fit length %.2f s", seconds);
+    CHECK(std::fabs(hz - 220.0) < 8.0, "fit changed the pitch (%.0f Hz)", hz);
+
+    //  Same sample, 4 lines: squeezed to a quarter... half of its length.
+    Rig fast;
+    auto n2 = n;
+    n2.fitLines = 4;
+    fast.row(true, n2, 0, 0, 0, 0.0, false, 1);
+    for (int i = 0; i < 20; ++i)
+        fast.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+    const double s2 = soundingSeconds(fast.out);
+    std::printf("fit to 4 lines: lasts %.2f s (expect 0.5)\n", s2);
+    CHECK(s2 > 0.42 && s2 < 0.62, "squeeze length %.2f s", s2);
+}
+
+static void testFollowsHostTempo()
+{
+    const auto sine = makeSine(220.0, 1.0);
+    for (double hostBpm : { 120.0, 60.0, 240.0 })
+    {
+        Rig rig;
+        rig.framesPerLine = kSR * 60.0 / (hostBpm * 4.0);
+        auto n = makeNote(sine, 0.0, false);
+        n.timeMode = 1;
+        n.sampleBpm = 120.0;                              // the sample was made at 120
+        rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+        for (int i = 0; i < 60; ++i)
+            rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+        const double seconds = soundingSeconds(rig.out);
+        const double expect = 120.0 / hostBpm;
+        std::printf("sample at 120 bpm, host %.0f bpm: lasts %.2f s (expect %.2f)\n", hostBpm, seconds, expect);
+        CHECK(std::fabs(seconds - expect) < expect * 0.12, "tempo follow length %.2f s", seconds);
+    }
+}
+
+static void testWarpKeepsTransient()
+{
+    //  A drum-like hit: sharp attack then decay. Stretched 2x it must still start with its full attack.
+    Buf b;
+    b.l.resize(44100);
+    b.r.resize(44100);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    for (size_t i = 0; i < b.l.size(); ++i)
+        b.l[i] = b.r[i] = d(rng) * static_cast<float>(std::exp(-static_cast<double>(i) / 2500.0)) * 0.9f;
+
+    Rig rig;
+    auto n = makeNote(b, 0.0, false);
+    n.timeMode = 2;
+    n.fitLines = 16;                                      // stretch to 2 s
+    rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+    const double peak = peakIn(rig.out, 0, 600);
+    std::printf("transient peak after 2x warp: %.3f (source peak ~0.9)\n", peak);
+    CHECK(peak > 0.6, "attack was softened (%.3f)", peak);
+    for (size_t i = 0; i < rig.out.size(); ++i)
+        CHECK(std::isfinite(rig.out[i]), "non-finite warp output");
+}
+
+static void testWarpLoopsAndStaysFinite()
+{
+    const auto noise = makeNoise(0.5);
+    Rig rig;
+    auto n = makeNote(noise, -7.0, true);
+    n.timeMode = 1;
+    rig.row(true, n, 0, 0, 0, 0.0, false, 1);
+    for (int i = 0; i < 24; ++i)
+        rig.row(false, ft::NoteParams {}, 0, 0, 0, 0.0, false, 1);
+    bool finite = true;
+    for (float v : rig.out) finite = finite && std::isfinite(v);
+    CHECK(finite, "looping warp produced non-finite output");
+    CHECK(rms(rig.out, rig.out.size() - 20000, rig.out.size()) > 0.05, "looping warp went silent");
+    std::printf("looping warp still sounding after %.1f s\n", rig.out.size() / kSR);
+}
+
 static void testGlide()
 {
     const auto sine = makeSine(220.0, 3.0);
@@ -659,6 +781,11 @@ int main()
     testStretchThroughRowCommand();
     testStretchSwitchIsClickFree();
     testGlide();
+    testKeepTempoPitchShift();
+    testFitToLines();
+    testFollowsHostTempo();
+    testWarpKeepsTransient();
+    testWarpLoopsAndStaysFinite();
     testRollVolumeStep();
     testRollPitchStep();
     testRollGate();

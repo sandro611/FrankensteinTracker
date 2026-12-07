@@ -904,6 +904,38 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     setupLabel(fadeOutLabel, "FADE OUT");
     setupLabel(gainLabel, "GAIN");
     setupLabel(tuneLabel, "TUNE");
+
+    // Time: how the sample is played against the tempo.
+    setupLabel(timeModeLabel, "TIME");
+    timeModeBox.addItem("Original speed (pitch moves tempo)", 1);
+    timeModeBox.addItem("Keep tempo (pitch only)", 2);
+    timeModeBox.addItem("Fit to lines (follows tempo)", 3);
+    styleCombo(timeModeBox);
+    timeModeBox.setSelectedId(1, juce::dontSendNotification);
+    timeModeBox.setTooltip("Original speed: pitching a sample changes its tempo, like a record.\n"
+                           "Keep tempo: pitch changes, the speed does not.\n"
+                           "Fit to lines: the whole sample is stretched to last a set number of lines, at any pitch.");
+    addAndMakeVisible(timeModeBox);
+
+    setupLabel(fitLinesLabel, "");
+    fitLinesSlider.setRange(0.0, 256.0, 1.0);
+    fitLinesSlider.setValue(0.0, juce::dontSendNotification);
+    styleSlider(fitLinesSlider);
+    fitLinesSlider.setTooltip("Fit to lines: how many lines the sample lasts. 0 = the whole pattern");
+    addAndMakeVisible(fitLinesSlider);
+
+    setupLabel(sampleBpmLabel, "");
+    sampleBpmSlider.setRange(0.0, 300.0, 0.1);
+    sampleBpmSlider.setValue(0.0, juce::dontSendNotification);
+    styleSlider(sampleBpmSlider);
+    sampleBpmSlider.setTooltip("Keep tempo: the tempo the sample was made at. With it set, the sample follows the project tempo. 0 = off");
+    addAndMakeVisible(sampleBpmSlider);
+
+    fitAutoButton.setButtonText("AUTO");
+    fitAutoButton.setTooltip("Work out the number of lines (or the sample BPM) that matches the sample's length at the project tempo");
+    fitAutoButton.setColour(juce::TextButton::buttonColourId, panelRaised);
+    fitAutoButton.setColour(juce::TextButton::textColourOffId, textColour);
+    addAndMakeVisible(fitAutoButton);
     setupLabel(hotkeyLabel, "KEYS   1-9 quick effects (1 glide 2 vibrato 3 arp 4 roll 5 delay 6 cut 7 stretch 8 retrigger 9 reverse)   Enter write   Del delete note   Ctrl+C / Ctrl+V copy / paste   Wheel scroll   Ctrl+Wheel slice");
     setupLabel(footerLabel, "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: slice    SHIFT + WHEEL: transpose    RIGHT CLICK: clear cell");
 
@@ -1197,6 +1229,8 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     trimEndSlider.setDoubleClickReturnValue(true, 1.0);
     fadeInSlider.setDoubleClickReturnValue(true, 0.0);
     fadeOutSlider.setDoubleClickReturnValue(true, 0.0);
+    fitLinesSlider.setDoubleClickReturnValue(true, 0.0);
+    sampleBpmSlider.setDoubleClickReturnValue(true, 0.0);
 
     for (auto& extra : commandExtra)
         extra.onValueChange = updateCommandInput;
@@ -1286,6 +1320,58 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         processor.setSampleSettings(track, settings);
         commitSampleSettings();
     };
+    const auto commitTime = [this]
+    {
+        if (updatingFromModel)
+            return;
+        const auto track = selectedTrackBox.getSelectedId() - 1;
+        auto settings = processor.getSampleSettings(track);
+        settings.timeMode = timeModeBox.getSelectedId() - 1;
+        settings.fitLines = static_cast<int>(fitLinesSlider.getValue());
+        settings.sampleBpm = static_cast<float>(sampleBpmSlider.getValue());
+        processor.setSampleSettings(track, settings);
+        updateTimeControls();
+        commitSampleSettings();
+    };
+    timeModeBox.onChange = commitTime;
+    fitLinesSlider.onValueChange = commitTime;
+    sampleBpmSlider.onValueChange = commitTime;
+
+    fitAutoButton.onClick = [this]
+    {
+        const auto track = selectedTrackBox.getSelectedId() - 1;
+        auto settings = processor.getSampleSettings(track);
+        const auto sample = processor.getSampleView(track);
+        if (sample.buffer == nullptr || sample.sampleRate <= 0.0)
+            return;
+
+        const auto endFrame = settings.endFrame > 0 ? settings.endFrame : sample.buffer->getNumSamples();
+        const auto seconds = static_cast<double>(juce::jmax(1, endFrame - settings.startFrame)) / sample.sampleRate;
+
+        // Frames per line at the project tempo; before the first block has run, assume 120 bpm.
+        const auto framesPerLine = processor.getFramesPerLine() > 0.0 ? processor.getFramesPerLine()
+                                                                       : processor.getSampleRate() * 60.0 / (120.0 * 4.0);
+        const auto secondsPerLine = framesPerLine / juce::jmax(1.0, processor.getSampleRate());
+
+        // A loop is whole beats long, so round to a multiple of 4 lines; a hit shorter
+        // than that rounds to the nearest line.
+        auto lines = seconds / secondsPerLine;
+        lines = lines >= 6.0 ? std::round(lines / 4.0) * 4.0 : std::round(lines);
+        const auto n = juce::jlimit(1, 256, static_cast<int>(lines));
+
+        if (settings.timeMode == 1)
+            settings.sampleBpm = static_cast<float>(juce::jlimit(20.0, 300.0, n * 15.0 / seconds));   // 4 lines = 1 beat
+        else
+        {
+            settings.timeMode = 2;
+            settings.fitLines = n;
+        }
+
+        processor.setSampleSettings(track, settings);
+        refreshSampleControls();
+        commitSampleSettings();
+    };
+
     loopButton.onClick = [this]
     {
         if (updatingFromModel)
@@ -1724,6 +1810,28 @@ void FrankensteinAudioProcessorEditor::commitCommand()
 
 //  Which extra controls a command has, what they are called and their ranges.
 //  An unused control is hidden. Resetting puts them back to their defaults.
+//  Labels and which time controls apply to the chosen mode.
+void FrankensteinAudioProcessorEditor::updateTimeControls()
+{
+    const auto mode = timeModeBox.getSelectedId() - 1;
+    const auto lines = static_cast<int>(fitLinesSlider.getValue());
+    const auto bpm = sampleBpmSlider.getValue();
+
+    fitLinesLabel.setText(lines == 0 ? juce::String("FIT TO LINES   whole pattern (" + juce::String(processor.getPatternLength()) + ")")
+                                     : "FIT TO LINES   " + juce::String(lines),
+                          juce::dontSendNotification);
+    sampleBpmLabel.setText(bpm <= 0.0 ? juce::String("SAMPLE BPM   off")
+                                      : "SAMPLE BPM   " + juce::String(bpm, 1),
+                           juce::dontSendNotification);
+
+    const auto hasSample = processor.getSampleView(juce::jmax(0, selectedTrackBox.getSelectedId() - 1)).buffer != nullptr;
+    fitLinesSlider.setEnabled(hasSample && mode == 2);
+    fitLinesLabel.setEnabled(mode == 2);
+    sampleBpmSlider.setEnabled(hasSample && mode == 1);
+    sampleBpmLabel.setEnabled(mode == 1);
+    fitAutoButton.setEnabled(hasSample && mode != 0);
+}
+
 void FrankensteinAudioProcessorEditor::configureExtraControls(int command, bool resetValues)
 {
     struct Spec { const char* name; double lo, hi, step; };
@@ -1845,6 +1953,9 @@ void FrankensteinAudioProcessorEditor::refreshSampleEditLabels()
     tuneSemiSlider.setValue(settings.tuneSemitones, juce::dontSendNotification);
     tuneCentsSlider.setValue(settings.tuneCents, juce::dontSendNotification);
     loopButton.setToggleState(settings.loopSlices, juce::dontSendNotification);
+    timeModeBox.setSelectedId(settings.timeMode + 1, juce::dontSendNotification);
+    fitLinesSlider.setValue(settings.fitLines, juce::dontSendNotification);
+    sampleBpmSlider.setValue(settings.sampleBpm, juce::dontSendNotification);
     normalizeButton.setToggleState(settings.normalize, juce::dontSendNotification);
     reverseSampleButton.setToggleState(settings.reverse, juce::dontSendNotification);
     updatingFromModel = false;
@@ -1891,8 +2002,11 @@ void FrankensteinAudioProcessorEditor::refreshSampleControls()
                            static_cast<juce::Component*>(&gainSlider), static_cast<juce::Component*>(&tuneSemiSlider),
                            static_cast<juce::Component*>(&tuneCentsSlider), static_cast<juce::Component*>(&normalizeButton),
                            static_cast<juce::Component*>(&reverseSampleButton), static_cast<juce::Component*>(&clearTrimButton),
-                           static_cast<juce::Component*>(&loopButton) })
+                           static_cast<juce::Component*>(&loopButton), static_cast<juce::Component*>(&timeModeBox),
+                           static_cast<juce::Component*>(&fitLinesSlider), static_cast<juce::Component*>(&sampleBpmSlider),
+                           static_cast<juce::Component*>(&fitAutoButton) })
         control->setEnabled(hasSample);
+    updateTimeControls();
 
     waveform.setTrack(track);
     waveform.repaint();
@@ -2244,7 +2358,7 @@ void FrankensteinAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(14.0f, 178.0f, width, 56.0f, 6.0f);   // track strips
     g.fillRoundedRectangle(14.0f, 240.0f, width, 34.0f, 6.0f);   // clip launcher
     g.fillRoundedRectangle(14.0f, 282.0f, width, 100.0f, 6.0f);  // command column
-    g.fillRoundedRectangle(14.0f, 390.0f, width, 96.0f, 6.0f);   // sample edit
+    g.fillRoundedRectangle(14.0f, 390.0f, width, 144.0f, 6.0f);  // sample edit, library, pattern files and time controls
 
     g.setColour(accent);
     g.fillRoundedRectangle(22.0f, 20.0f, 3.0f, 26.0f, 1.5f);
@@ -2376,6 +2490,15 @@ void FrankensteinAudioProcessorEditor::resized()
     patternFolderButton.setBounds(26, 502, 132, 26);
     savePatternButton.setBounds(166, 502, 132, 26);
     loadPatternButton.setBounds(306, 502, 132, 26);
+
+    // Time controls share that row to the right. Labels sit in the gap above it.
+    timeModeLabel.setBounds(470, 488, 120, 12);
+    timeModeBox.setBounds(470, 502, 236, 26);
+    fitLinesLabel.setBounds(722, 488, 210, 12);
+    fitLinesSlider.setBounds(722, 502, 150, 26);
+    sampleBpmLabel.setBounds(886, 488, 190, 12);
+    sampleBpmSlider.setBounds(886, 502, 130, 26);
+    fitAutoButton.setBounds(1024, 502, 62, 26);
 
     const auto gridTop = 540;
     trackerViewport.setBounds(viewportX, gridTop, viewportWidth, juce::jmax(160, getHeight() - gridTop - 32));
