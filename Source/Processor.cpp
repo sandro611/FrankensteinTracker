@@ -100,6 +100,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
                                                                NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.85f));
         layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("mute", channel), 1 },
                                                               "Track " + String(channel + 1) + " mute", false));
+        layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("solo", channel), 1 },
+                                                              "Track " + String(channel + 1) + " solo", false));
     }
 
     return { layout.begin(), layout.end() };
@@ -1022,6 +1024,20 @@ double FrankensteinAudioProcessor::ppqForLine(int line)
     return static_cast<double>(line) / linesPerQuarter;
 }
 
+//  A track is heard unless it is muted, or some track is soloed and it is not that one.
+bool FrankensteinAudioProcessor::isTrackAudible(int channel) const
+{
+    if (parameters.getRawParameterValue(parameterId("mute", channel))->load() > 0.5f)
+        return false;
+
+    auto anySolo = false;
+    for (int other = 0; other < channelCount; ++other)
+        if (parameters.getRawParameterValue(parameterId("solo", other))->load() > 0.5f)
+            anySolo = true;
+
+    return !anySolo || parameters.getRawParameterValue(parameterId("solo", channel))->load() > 0.5f;
+}
+
 void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, int blockSize,
                                            juce::MidiBuffer& outputMidi, double framesPerLine)
 {
@@ -1042,7 +1058,7 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
     {
         const auto trackIndex = static_cast<size_t>(channel);
         const auto cell = lineSnapshot[trackIndex];
-        const auto muted = parameters.getRawParameterValue(parameterId("mute", channel))->load() > 0.5f;
+        const auto muted = !isTrackAudible(channel);
         const auto command = cell.command.command;
         const auto x = juce::jlimit(0, 15, cell.command.valueX);
         const auto y = juce::jlimit(0, 15, cell.command.valueY);
@@ -1191,8 +1207,9 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     std::array<float, channelCount> trackGains {};
     for (int channel = 0; channel < channelCount; ++channel)
     {
-        const auto muted = parameters.getRawParameterValue(parameterId("mute", channel))->load() > 0.5f;
-        trackGains[static_cast<size_t>(channel)] = muted ? 0.0f : parameters.getRawParameterValue(parameterId("volume", channel))->load();
+        trackGains[static_cast<size_t>(channel)] = isTrackAudible(channel)
+            ? parameters.getRawParameterValue(parameterId("volume", channel))->load()
+            : 0.0f;
     }
 
     if (patternNow != lastPattern || lengthNow != lastPatternLength)

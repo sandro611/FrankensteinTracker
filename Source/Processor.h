@@ -218,6 +218,7 @@ private:
     void initialiseEmptyPatterns();
     void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
+    bool isTrackAudible(int channel) const;
 
     static int lineForPpq(double ppq);
     static double ppqForLine(int line);

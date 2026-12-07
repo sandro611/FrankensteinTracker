@@ -97,6 +97,12 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 `Delete` or `Backspace` clears the selected cell (the note and its effect).
 `Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
 
+## Mute and solo
+
+Each track has **M** (mute) and **S** (solo) buttons. While any track is soloed, only
+soloed tracks are heard (and send MIDI); several can be soloed at once. Both are
+host parameters, so they can be automated and are saved with the project.
+
 ## Mouse
 
 - **Wheel** over the grid scrolls the lines. **Ctrl+wheel** changes the slice of the

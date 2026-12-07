@@ -928,6 +928,13 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         trackMutes[index].setColour(juce::ToggleButton::textColourId, dimText);
         trackMutes[index].setColour(juce::ToggleButton::tickColourId, accent);
         addAndMakeVisible(trackMutes[index]);
+
+        trackSolos[index].setButtonText("S");
+        trackSolos[index].setTooltip("Solo this sample track: only soloed tracks are heard");
+        trackSolos[index].setColour(juce::ToggleButton::textColourId, dimText);
+        trackSolos[index].setColour(juce::ToggleButton::tickColourId, juce::Colour(0xffe8c547));
+        addAndMakeVisible(trackSolos[index]);
+        trackSoloAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("solo", track), trackSolos[index]);
         trackGainAttachments[index] = std::make_unique<SliderAttachment>(processor.parameters, parameterId("volume", track), trackGains[index]);
         trackMuteAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("mute", track), trackMutes[index]);
     }
@@ -2209,8 +2216,9 @@ void FrankensteinAudioProcessorEditor::resized()
         const auto index = static_cast<size_t>(track);
         const auto x = viewportX + lineNumberWidth + track * trackWidth;
         trackLabels[index].setBounds(x + 4, 190, 72, 13);
-        trackMutes[index].setBounds(x + 3, 206, 27, 25);
-        trackGains[index].setBounds(x + 32, 205, juce::jmax(40, trackWidth - 38), 26);
+        trackMutes[index].setBounds(x + 3, 206, 26, 25);
+        trackSolos[index].setBounds(x + 29, 206, 26, 25);
+        trackGains[index].setBounds(x + 57, 205, juce::jmax(30, trackWidth - 63), 26);
     }
 
     clipLabel.setBounds(left, 250, 140, 14);

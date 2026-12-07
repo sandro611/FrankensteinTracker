@@ -264,6 +264,7 @@ private:
     std::array<juce::Label, FrankensteinAudioProcessor::channelCount> trackLabels;
     std::array<juce::Slider, FrankensteinAudioProcessor::channelCount> trackGains;
     std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackMutes;
+    std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackSolos;
     std::unique_ptr<ComboAttachment> patternAttachment;
     std::unique_ptr<ComboAttachment> lengthAttachment;
     std::unique_ptr<ButtonAttachment> runAttachment;
@@ -272,6 +273,7 @@ private:
     std::unique_ptr<SliderAttachment> masterAttachment;
     std::array<std::unique_ptr<SliderAttachment>, FrankensteinAudioProcessor::channelCount> trackGainAttachments;
     std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackMuteAttachments;
+    std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackSoloAttachments;
 
     bool updatingFromModel = false;
 
