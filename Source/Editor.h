@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "Processor.h"
 #include "Shared.h"
 #include <functional>
@@ -162,6 +164,13 @@ private:
     void refreshCommandPanel();
     void commitCommand();
     void applyAlwaysOnTop();
+    void captureBaseColours();
+
+public:
+    // Re-tints every control for the current theme. Called for every open window.
+    void remapColours();
+
+private:
     void toggleMinimised();
     int trackForDropPoint(juce::Point<int> point) const;
     void configureExtraControls(int command, bool resetValues);
@@ -186,6 +195,8 @@ private:
     juce::ComboBox sliceBox;
     juce::ComboBox noteInputBox;
 
+    juce::ComboBox themeBox;
+    std::map<std::pair<juce::Component*, int>, juce::Colour> baseColours;
     juce::TextButton minimiseButton;
     juce::TextButton pinButton;
     bool minimised = false;

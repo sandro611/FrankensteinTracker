@@ -97,6 +97,13 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 `Delete` or `Backspace` clears the selected cell (the note and its effect).
 `Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
 
+## Colour themes
+
+The **theme** dropdown (top right) tints the whole interface: Yellow, Blue, Red,
+Green, Orange (the original) or White. Panels pick up the colour as an undertone
+and the accents take it. The choice is a user preference: it is remembered for
+every project and every instance.
+
 ## Mute and solo
 
 Each track has **M** (mute) and **S** (solo) buttons. While any track is soloed, only

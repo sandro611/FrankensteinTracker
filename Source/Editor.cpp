@@ -13,6 +13,13 @@
 
 namespace
 {
+//  Every open editor, so a theme change reaches all of them.
+std::vector<FrankensteinAudioProcessorEditor*>& liveEditors()
+{
+    static std::vector<FrankensteinAudioProcessorEditor*> editors;
+    return editors;
+}
+
 // The six effects, as they appear in the command dropdown.
 juce::StringArray makeCommandNames()
 {
@@ -811,6 +818,14 @@ void SampleWaveformView::timerCallback()
 FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinAudioProcessor& processorToUse)
     : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse), waveform(processorToUse)
 {
+    // Every control is built from the original palette, then the saved theme is
+    // applied at the end. That way a theme is always worked out from the base
+    // colours and never from a colour that was already tinted.
+    if (liveEditors().empty())
+        loadSavedColourTheme();
+    const auto wantedTheme = currentColourTheme;
+    applyColourTheme(baseColourTheme);
+
     setSize(1280, 900);
     setResizable(true, true);
     setResizeLimits(760, 620, 1900, 1300);
@@ -836,6 +851,20 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         applyAlwaysOnTop();
     };
     addAndMakeVisible(pinButton);
+
+    for (size_t i = 0; i < colourThemes.size(); ++i)
+        themeBox.addItem(colourThemes[i].name, static_cast<int>(i) + 1);
+    styleCombo(themeBox);
+    themeBox.setTooltip("Colour theme");
+    themeBox.setSelectedId(baseColourTheme + 1, juce::dontSendNotification);
+    themeBox.onChange = [this]
+    {
+        applyColourTheme(themeBox.getSelectedId() - 1);
+        saveColourTheme();
+        for (auto* editor : liveEditors())
+            editor->remapColours();
+    };
+    addAndMakeVisible(themeBox);
 
     brandLabel.setText("FRANKENSTEIN TRACKER", juce::dontSendNotification);
     brandLabel.setFont(juce::Font(juce::FontOptions(22.0f, juce::Font::bold)));
@@ -1397,6 +1426,14 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     // every value read above is a default. The processor says when the state has
     // landed, and the whole UI is re-read then. No timer, and nothing polls.
     processor.onStateRestored = [this] { refreshEverythingFromProcessor(); };
+
+    // Finally the theme: remember every colour as built (the base palette), then
+    // tint them all for the saved theme.
+    liveEditors().push_back(this);
+    captureBaseColours();
+    applyColourTheme(wantedTheme);
+    themeBox.setSelectedId(wantedTheme + 1, juce::dontSendNotification);
+    remapColours();
 }
 
 //  Keeps the host's plugin window above other windows. Windows only; elsewhere
@@ -1581,8 +1618,51 @@ void FrankensteinAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
     g.drawText("DROP TO LOAD INTO TRACK " + juce::String(dropTrack + 1), area.withHeight(40), juce::Justification::centred);
 }
 
+//  ---- Colour themes ---------------------------------------------------------------------
+
+namespace
+{
+//  JUCE keeps a component's colours as properties named "jcclr_" + the colour id in hex.
+void collectColours(juce::Component& component, std::map<std::pair<juce::Component*, int>, juce::Colour>& into)
+{
+    const auto& properties = component.getProperties();
+    for (int i = 0; i < properties.size(); ++i)
+    {
+        const auto name = properties.getName(i).toString();
+        if (name.startsWith("jcclr_"))
+        {
+            const auto id = name.substring(6).getHexValue32();
+            into[{ &component, id }] = juce::Colour(static_cast<juce::uint32>(static_cast<juce::int64>(properties.getValueAt(i))));
+        }
+    }
+
+    for (auto* child : component.getChildren())
+        collectColours(*child, into);
+}
+}
+
+void FrankensteinAudioProcessorEditor::captureBaseColours()
+{
+    baseColours.clear();
+    collectColours(*this, baseColours);
+}
+
+void FrankensteinAudioProcessorEditor::remapColours()
+{
+    for (const auto& entry : baseColours)
+        entry.first.first->setColour(entry.first.second, retint(entry.second, currentColourTheme));
+
+    themeBox.setSelectedId(currentColourTheme + 1, juce::dontSendNotification);
+    grid.repaint();
+    waveform.repaint();
+    repaint();
+}
+
 FrankensteinAudioProcessorEditor::~FrankensteinAudioProcessorEditor()
 {
+    auto& editors = liveEditors();
+    editors.erase(std::remove(editors.begin(), editors.end(), this), editors.end());
+
     // The processor outlives the window. Leaving this set would call into a
     // destroyed editor the next time the host restores state.
     processor.onStateRestored = nullptr;
@@ -2174,6 +2254,7 @@ void FrankensteinAudioProcessorEditor::resized()
 {
     const auto left = 22;
 
+    themeBox.setBounds(getWidth() - 232, 10, 100, 24);
     minimiseButton.setBounds(getWidth() - 46, 10, 32, 24);
     pinButton.setBounds(getWidth() - 126, 10, 74, 24);
 
