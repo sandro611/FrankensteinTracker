@@ -26,6 +26,21 @@ the instrument you want.
   to the output, so you hear what you play. Send the DAW's keyboard to the plugin and
   set the track to the channel the keyboard uses (usually 1).
 - Mute and solo work on MIDI tracks too. Audio tracks no longer send MIDI.
+- **Test note:** the note button in a MIDI track's strip sends a short C3 on its
+  channel, even with the transport stopped. Use it to check the routing.
+
+**Getting the MIDI into the DAW.** The plugin declares both a MIDI input and a MIDI
+output. In **Bitwig**, on the track that should receive the notes, open its note input
+chooser and pick the track the tracker is on; the plugin's note output is in that
+track's submenu. Other hosts route plugin MIDI output in their own way (in Reaper, for
+example, through a send of the MIDI). The plugin cannot appear as a hardware-style MIDI
+port such as `FLOW 8 MIDI IN`: those are drivers, not something a plugin can create on
+Windows (a tool such as loopMIDI would be needed for that).
+
+## Clear sample
+
+**CLEAR SAMPLE** (next to LOAD SAMPLE) removes the sample from the selected track and
+resets its trim, slices and settings. The pattern is kept.
 
 ## Time and pitch
 

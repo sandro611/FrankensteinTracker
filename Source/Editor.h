@@ -229,6 +229,7 @@ private:
     juce::Slider tempoSlider;
     juce::Slider masterSlider;
     juce::TextButton loadSampleButton { "LOAD SAMPLE" };
+    juce::TextButton clearSampleButton { "CLEAR SAMPLE" };
     juce::TextButton libraryFolderButton { "LIB FOLDER" };
     juce::TextButton libraryRefreshButton { "SCAN" };
     juce::TextButton saveChopsButton { "SAVE CHOPS" };
@@ -285,6 +286,7 @@ private:
     std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackMidiButtons;
     std::array<juce::ComboBox, FrankensteinAudioProcessor::channelCount> trackMidiChannels;
     std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackRecButtons;
+    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackTestButtons;
     std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackMidiAttachments;
     std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackRecAttachments;
     bool updatingTrackModes = false;

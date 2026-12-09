@@ -346,6 +346,35 @@ bool FrankensteinAudioProcessor::loadSample(int channel, const juce::File& file,
     return true;
 }
 
+void FrankensteinAudioProcessor::clearSample(int channel)
+{
+    if (channel < 0 || channel >= channelCount)
+        return;
+
+    const auto index = static_cast<size_t>(channel);
+    {
+        // The audio itself stays alive in sampleStorage: a note that is sounding right now
+        // may still be reading it. Only the track's pointer to it goes.
+        const juce::SpinLock::ScopedLockType lock(sampleLock);
+        currentSamples[index].store(nullptr, std::memory_order_release);
+        samplePaths[index].clear();
+    }
+
+    sampleMissing[index].store(false, std::memory_order_relaxed);
+    expectedSampleNames[index].clear();
+
+    {
+        const juce::SpinLock::ScopedLockType lock(settingsLock);
+        SampleSettings fresh;
+        buildEqualSlicePoints(fresh, 1);
+        sampleSettings[index] = fresh;
+        sliceCounts[index].store(1, std::memory_order_relaxed);
+    }
+
+    // The audio thread owns the engines, so it is asked to silence the track.
+    engineResetRequested[index].store(true);
+}
+
 FrankensteinAudioProcessor::SampleView FrankensteinAudioProcessor::getSampleView(int channel) const
 {
     if (channel < 0 || channel >= channelCount)
@@ -1333,6 +1362,35 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         lastAbsoluteLine = -1;
         lastPattern = patternNow;
         lastPatternLength = lengthNow;
+    }
+
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto index = static_cast<size_t>(channel);
+
+        if (engineResetRequested[index].exchange(false))
+            engines[index].reset();
+
+        // A test note from the editor goes out even when the transport is stopped.
+        if (testNoteRequested[index].exchange(false))
+        {
+            generatedMidi.addEvent(juce::MidiMessage::noteOn(getMidiChannel(channel), 60, static_cast<juce::uint8>(100)), 0);
+            testNoteSamplesLeft[index] = juce::jmax(1, juce::roundToInt(preparedSampleRate * 0.3));
+        }
+
+        if (testNoteSamplesLeft[index] > 0)
+        {
+            const auto blockLength = buffer.getNumSamples();
+            if (testNoteSamplesLeft[index] <= blockLength)
+            {
+                generatedMidi.addEvent(juce::MidiMessage::noteOff(getMidiChannel(channel), 60), juce::jmax(0, testNoteSamplesLeft[index] - 1));
+                testNoteSamplesLeft[index] = 0;
+            }
+            else
+            {
+                testNoteSamplesLeft[index] -= blockLength;
+            }
+        }
     }
 
     // MIDI coming in from the host. A MIDI track with REC armed echoes what it hears on

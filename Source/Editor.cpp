@@ -1029,6 +1029,13 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
             }
         };
 
+        trackTestButtons[index].setButtonText(juce::String::fromUTF8("\xe2\x99\xaa"));      // eighth note
+        trackTestButtons[index].setTooltip("Send a test note (C3) on this track's MIDI channel, to check the routing in the DAW");
+        trackTestButtons[index].setColour(juce::TextButton::buttonColourId, panelRaised);
+        trackTestButtons[index].setColour(juce::TextButton::textColourOffId, textColour);
+        addChildComponent(trackTestButtons[index]);
+        trackTestButtons[index].onClick = [this, track] { processor.requestTestNote(track); };
+
         trackRecButtons[index].setButtonText("REC");
         trackRecButtons[index].setClickingTogglesState(true);
         trackRecButtons[index].setTooltip("Record: notes the DAW sends on this track's channel are written into the pattern as it plays, and passed through to the output");
@@ -1138,7 +1145,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     loopButton.setTooltip("When off, a slice plays once and stops instead of sustaining");
     addAndMakeVisible(loopButton);
 
-    for (auto* button : { &loadSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton, &libraryFolderButton, &libraryRefreshButton, &saveChopsButton, &patternFolderButton, &savePatternButton, &loadPatternButton })
+    for (auto* button : { &loadSampleButton, &clearSampleButton, &chopButton, &clearButton, &writeCommandButton, &updateCommandButton, &libraryFolderButton, &libraryRefreshButton, &saveChopsButton, &patternFolderButton, &savePatternButton, &loadPatternButton })
     {
         button->setColour(juce::TextButton::buttonColourId, panelRaised);
         button->setColour(juce::TextButton::textColourOffId, textColour);
@@ -1507,6 +1514,15 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     grid.onCellSelected = [this](int line, int track) { refreshCellSelection(line, track); };
 
     loadSampleButton.onClick = [this] { chooseSampleFile(); };
+    addAndMakeVisible(clearSampleButton);
+    clearSampleButton.setTooltip("Remove the loaded sample from the selected track and reset its trim, slices and settings. The pattern is kept");
+    clearSampleButton.onClick = [this]
+    {
+        processor.clearSample(selectedTrackBox.getSelectedId() - 1);
+        refreshEverythingFromProcessor();
+        grid.repaint();
+        waveform.repaint();
+    };
     libraryFolderButton.onClick = [this] { chooseLibraryFolder(); };
     libraryRefreshButton.onClick = [this] { refreshLibraryList(); };
     saveChopsButton.onClick = [this] { exportChops(); };
@@ -1866,6 +1882,7 @@ void FrankensteinAudioProcessorEditor::updateTrackModeControls()
         trackGains[index].setVisible(!midi);
         trackMidiChannels[index].setVisible(midi);
         trackRecButtons[index].setVisible(midi);
+        trackTestButtons[index].setVisible(midi);
         trackMidiChannels[index].setSelectedId(processor.getMidiChannel(track), juce::dontSendNotification);
     }
     updatingTrackModes = false;
@@ -2059,6 +2076,7 @@ void FrankensteinAudioProcessorEditor::refreshSampleControls()
     sampleNameLabel.setText(sample.name.isNotEmpty() ? sample.name : "No sample loaded", juce::dontSendNotification);
     sampleNameLabel.setTooltip(processor.getSamplePath(track));
     chopButton.setEnabled(sample.buffer != nullptr);
+    clearSampleButton.setEnabled(sample.buffer != nullptr);
     const auto hasSample = sample.buffer != nullptr;
     for (auto* control : { static_cast<juce::Component*>(&trimStartSlider), static_cast<juce::Component*>(&trimEndSlider),
                            static_cast<juce::Component*>(&fadeInSlider), static_cast<juce::Component*>(&fadeOutSlider),
@@ -2456,8 +2474,9 @@ void FrankensteinAudioProcessorEditor::resized()
 
     trackLabel.setBounds(left, 122, 100, 12);
     selectedTrackBox.setBounds(left, 138, 96, 28);
-    loadSampleButton.setBounds(126, 138, 118, 28);
-    sampleNameLabel.setBounds(252, 138, 220, 28);
+    loadSampleButton.setBounds(126, 138, 112, 28);
+    clearSampleButton.setBounds(244, 138, 112, 28);
+    sampleNameLabel.setBounds(362, 138, 112, 28);
     sliceLabel.setBounds(482, 122, 100, 12);
     sliceBox.setBounds(482, 138, 92, 28);
     chopButton.setBounds(582, 138, 124, 28);
@@ -2475,6 +2494,7 @@ void FrankensteinAudioProcessorEditor::resized()
         const auto x = viewportX + lineNumberWidth + track * trackWidth;
         trackLabels[index].setBounds(x + 4, 190, 72, 13);
         trackMidiButtons[index].setBounds(x + trackWidth - 52, 187, 46, 17);
+        trackTestButtons[index].setBounds(x + trackWidth - 78, 187, 22, 17);
         trackMutes[index].setBounds(x + 3, 206, 26, 25);
         trackSolos[index].setBounds(x + 29, 206, 26, 25);
         trackGains[index].setBounds(x + 57, 205, juce::jmax(30, trackWidth - 63), 26);

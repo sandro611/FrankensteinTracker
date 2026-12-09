@@ -124,7 +124,8 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "FrankensteinTracker2"; }
-    bool acceptsMidi() const override { return false; }
+    // Both directions are declared to the host: MIDI tracks send notes out, and REC takes notes in.
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return true; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 5.0; }
@@ -235,6 +236,12 @@ private:
     void resetMidiState();
 
 public:
+    //  Removes the sample from a track (and resets its trim, slices and settings).
+    void clearSample(int channel);
+
+    //  Sends a short test note on a MIDI track's channel, to check the routing in the DAW.
+    void requestTestNote(int channel) { if (channel >= 0 && channel < channelCount) testNoteRequested[static_cast<size_t>(channel)].store(true); }
+
     //  A track either plays its sample or sends MIDI (to the host, on its own channel).
     bool isMidiTrack(int channel) const;
     int getMidiChannel(int channel) const;
@@ -276,6 +283,9 @@ private:
         int retrigEvery = 0;       // retrigger every n ticks (0 = off)
     };
     std::array<MidiTrackState, channelCount> midiState {};
+    std::array<std::atomic<bool>, channelCount> testNoteRequested {};
+    std::array<std::atomic<bool>, channelCount> engineResetRequested {};
+    std::array<int, channelCount> testNoteSamplesLeft {};
     std::atomic<int> playingLine { -1 };
 
     std::array<std::atomic<int>, channelCount> playingSlices {};
