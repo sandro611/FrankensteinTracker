@@ -163,6 +163,7 @@ private:
     void refreshEverythingFromProcessor();
     void refreshCommandPanel();
     void commitCommand();
+    void updateTrackModeControls();
     void updateTimeControls();
     void applyAlwaysOnTop();
     void captureBaseColours();
@@ -281,6 +282,12 @@ private:
     std::array<juce::Slider, FrankensteinAudioProcessor::channelCount> trackGains;
     std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackMutes;
     std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackSolos;
+    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackMidiButtons;
+    std::array<juce::ComboBox, FrankensteinAudioProcessor::channelCount> trackMidiChannels;
+    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackRecButtons;
+    std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackMidiAttachments;
+    std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackRecAttachments;
+    bool updatingTrackModes = false;
     std::unique_ptr<ComboAttachment> patternAttachment;
     std::unique_ptr<ComboAttachment> lengthAttachment;
     std::unique_ptr<ButtonAttachment> runAttachment;

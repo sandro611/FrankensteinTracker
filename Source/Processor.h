@@ -229,8 +229,16 @@ private:
     void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
     bool isTrackAudible(int channel) const;
+    void beginMidiRow(int channel, const Cell& cell, int sampleOffset, juce::MidiBuffer& outputMidi);
+    void midiTick(int tick, int sampleOffset, juce::MidiBuffer& outputMidi);
+    void midiNoteOff(int channel, int sampleOffset, juce::MidiBuffer& outputMidi);
+    void resetMidiState();
 
 public:
+    //  A track either plays its sample or sends MIDI (to the host, on its own channel).
+    bool isMidiTrack(int channel) const;
+    int getMidiChannel(int channel) const;
+
     //  Frames in one line at the project tempo (the host's, or the plugin's own), as of the
     //  last block. 0 before the first block has run.
     double getFramesPerLine() const
@@ -256,7 +264,18 @@ private:
     double lineClock = 0.0;      // samples since the current line began
     int tickIndex = 0;           // last tick fired in the current line
     bool lineActive = false;     // a line has begun since transport started
-    std::array<int, channelCount> activeMidiNotes {};
+    //  What a MIDI-mode track is doing on the host's MIDI output.
+    struct MidiTrackState
+    {
+        int activeNote = -1;       // sounding note, -1 = none
+        int channel = 1;           // MIDI channel the sounding note went out on
+        int velocity = 100;
+        int pendingNote = -1;      // a delayed note waiting for its tick
+        int pendingTick = -1;
+        int cutTick = -1;          // note-off at this tick of the line
+        int retrigEvery = 0;       // retrigger every n ticks (0 = off)
+    };
+    std::array<MidiTrackState, channelCount> midiState {};
     std::atomic<int> playingLine { -1 };
 
     std::array<std::atomic<int>, channelCount> playingSlices {};

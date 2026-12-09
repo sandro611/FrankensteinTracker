@@ -6,6 +6,27 @@ Notes run down the screen, tracks run across, and each line carries a note, a
 slice, a velocity and one effect command. Effects are timed
 within the line, so a note can start late or stop early inside its own row.
 
+## MIDI tracks
+
+Every track is either **audio** (plays its sample) or **MIDI**. The **MIDI** button in a
+track's strip switches it. A MIDI track sends its notes to the DAW instead of playing a
+sample, so you can drive any synth from the tracker: route the plugin's MIDI output to
+the instrument you want.
+
+- **Channel:** the dropdown in the strip (where the volume slider was) sets the MIDI
+  channel the track sends on, and listens on.
+- **Notes:** a note sounds until the next note on that track or a **Cut** (`C00` on a
+  line ends it). The velocity column is the MIDI velocity.
+- **Effects on MIDI tracks:** `D` delays the note by ticks, `C` ends it after `x` ticks,
+  `R` retriggers it every `x` ticks, `L` sends channel volume (CC 7) and `8` sends pan
+  (CC 10). The sample effects (stretch, slides and so on) do nothing on a MIDI track.
+- **Receiving: REC.** Arm **REC** on a MIDI track and the notes the DAW sends to the
+  plugin on that track's channel are written into its pattern, on the line that was
+  playing when each note arrived, while the pattern runs. They are also passed through
+  to the output, so you hear what you play. Send the DAW's keyboard to the plugin and
+  set the track to the channel the keyboard uses (usually 1).
+- Mute and solo work on MIDI tracks too. Audio tracks no longer send MIDI.
+
 ## Time and pitch
 
 Each track's sample has a **TIME** mode (the row under the sample controls):

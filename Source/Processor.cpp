@@ -51,7 +51,7 @@ FrankensteinAudioProcessor::FrankensteinAudioProcessor()
     : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       parameters(*this, nullptr, "FRANKENSTEIN", createParameterLayout())
 {
-    activeMidiNotes.fill(-1);
+    resetMidiState();
     for (int channel = 0; channel < channelCount; ++channel)
     {
         currentSamples[static_cast<size_t>(channel)].store(nullptr, std::memory_order_relaxed);
@@ -102,6 +102,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
                                                               "Track " + String(channel + 1) + " mute", false));
         layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("solo", channel), 1 },
                                                               "Track " + String(channel + 1) + " solo", false));
+        // A track plays its sample, or sends MIDI. A MIDI track sends on its own channel
+        // and, when armed, records what the host sends it on that channel.
+        layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("midi", channel), 1 },
+                                                              "Track " + String(channel + 1) + " MIDI mode", false));
+        layout.push_back(std::make_unique<AudioParameterInt>(ParameterID { parameterId("midich", channel), 1 },
+                                                             "Track " + String(channel + 1) + " MIDI channel", 1, 16, channel + 1));
+        layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("midirec", channel), 1 },
+                                                              "Track " + String(channel + 1) + " MIDI record", false));
     }
 
     return { layout.begin(), layout.end() };
@@ -191,7 +199,7 @@ void FrankensteinAudioProcessor::prepareToPlay(double sampleRate, int)
     lineClock = 0.0;
     tickIndex = 0;
     lineActive = false;
-    activeMidiNotes.fill(-1);
+    resetMidiState();
 }
 
 void FrankensteinAudioProcessor::releaseResources()
@@ -200,7 +208,7 @@ void FrankensteinAudioProcessor::releaseResources()
         engine.reset();
 
     lineActive = false;
-    activeMidiNotes.fill(-1);
+    resetMidiState();
 }
 
 bool FrankensteinAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -1041,6 +1049,112 @@ bool FrankensteinAudioProcessor::isTrackAudible(int channel) const
     return !anySolo || parameters.getRawParameterValue(parameterId("solo", channel))->load() > 0.5f;
 }
 
+bool FrankensteinAudioProcessor::isMidiTrack(int channel) const
+{
+    return parameters.getRawParameterValue(parameterId("midi", channel))->load() > 0.5f;
+}
+
+int FrankensteinAudioProcessor::getMidiChannel(int channel) const
+{
+    return juce::jlimit(1, 16, juce::roundToInt(parameters.getRawParameterValue(parameterId("midich", channel))->load()));
+}
+
+//  Forgets MIDI state without sending anything (for prepare and release; stopping uses midiNoteOff).
+void FrankensteinAudioProcessor::resetMidiState()
+{
+    for (auto& state : midiState)
+        state = MidiTrackState();
+}
+
+void FrankensteinAudioProcessor::midiNoteOff(int channel, int sampleOffset, juce::MidiBuffer& outputMidi)
+{
+    auto& state = midiState[static_cast<size_t>(channel)];
+    if (state.activeNote >= 0)
+        outputMidi.addEvent(juce::MidiMessage::noteOff(state.channel, state.activeNote), sampleOffset);
+    state.activeNote = -1;
+}
+
+//  A line on a MIDI track. A note lasts until the next note on the track or a Cut (C).
+//  D delays it by ticks, R repeats it every x ticks, L sends channel volume (CC 7), 8 sends pan (CC 10).
+void FrankensteinAudioProcessor::beginMidiRow(int channel, const Cell& cell, int sampleOffset, juce::MidiBuffer& outputMidi)
+{
+    auto& state = midiState[static_cast<size_t>(channel)];
+    const auto midiChannel = getMidiChannel(channel);
+    const auto audible = isTrackAudible(channel);
+    const auto command = cell.command.command;
+    const auto x = juce::jlimit(0, 15, cell.command.valueX);
+    const auto y = juce::jlimit(0, 15, cell.command.valueY);
+
+    // The channel was changed under a sounding note: end it where it started.
+    if (state.activeNote >= 0 && (state.channel != midiChannel || !audible))
+        midiNoteOff(channel, sampleOffset, outputMidi);
+
+    state.cutTick = command == CmdCut ? x : -1;
+    state.retrigEvery = command == CmdRetrigger ? x : 0;
+    state.pendingNote = -1;
+    state.pendingTick = -1;
+
+    if (!audible)
+        return;
+
+    if (command == CmdLevel || command == CmdPan)
+    {
+        const auto value = juce::jlimit(0, 127, ((x << 4) | y) / 2);
+        outputMidi.addEvent(juce::MidiMessage::controllerEvent(midiChannel, command == CmdLevel ? 7 : 10, value), sampleOffset);
+    }
+
+    if (cell.note < 0)
+        return;
+
+    midiNoteOff(channel, sampleOffset, outputMidi);
+    state.velocity = juce::jlimit(1, 127, cell.velocity);
+    state.channel = midiChannel;
+
+    const auto delay = command == CmdDelay ? juce::jlimit(0, ft::kTicksPerLine - 1, x) : 0;
+    if (delay == 0)
+    {
+        outputMidi.addEvent(juce::MidiMessage::noteOn(midiChannel, cell.note, static_cast<juce::uint8>(state.velocity)), sampleOffset);
+        state.activeNote = cell.note;
+    }
+    else
+    {
+        state.pendingNote = cell.note;
+        state.pendingTick = delay;
+    }
+}
+
+//  The tick-timed MIDI events: delayed notes, cuts and retriggers.
+void FrankensteinAudioProcessor::midiTick(int tick, int sampleOffset, juce::MidiBuffer& outputMidi)
+{
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        auto& state = midiState[static_cast<size_t>(channel)];
+
+        if (state.pendingNote >= 0 && state.pendingTick == tick)
+        {
+            midiNoteOff(channel, sampleOffset, outputMidi);
+            outputMidi.addEvent(juce::MidiMessage::noteOn(state.channel, state.pendingNote,
+                                                          static_cast<juce::uint8>(state.velocity)), sampleOffset);
+            state.activeNote = state.pendingNote;
+            state.pendingNote = -1;
+            state.pendingTick = -1;
+        }
+
+        if (state.cutTick >= 0 && tick >= state.cutTick)
+        {
+            midiNoteOff(channel, sampleOffset, outputMidi);
+            state.cutTick = -1;
+        }
+
+        if (tick > 0 && state.retrigEvery > 0 && tick % state.retrigEvery == 0 && state.activeNote >= 0)
+        {
+            const auto note = state.activeNote;
+            outputMidi.addEvent(juce::MidiMessage::noteOff(state.channel, note), sampleOffset);
+            outputMidi.addEvent(juce::MidiMessage::noteOn(state.channel, note, static_cast<juce::uint8>(state.velocity)), sampleOffset);
+        }
+    }
+}
+
 void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, int blockSize,
                                            juce::MidiBuffer& outputMidi, double framesPerLine)
 {
@@ -1066,29 +1180,21 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
         const auto x = juce::jlimit(0, 15, cell.command.valueX);
         const auto y = juce::jlimit(0, 15, cell.command.valueY);
 
-        if (activeMidiNotes[trackIndex] >= 0)
+        // A MIDI track sends notes to the host instead of playing a sample.
+        if (isMidiTrack(channel))
         {
-            outputMidi.addEvent(juce::MidiMessage::noteOff(channel + 1, activeMidiNotes[trackIndex]), sampleOffset);
-            activeMidiNotes[trackIndex] = -1;
+            engines[trackIndex].reset();
+            beginMidiRow(channel, cell, sampleOffset, outputMidi);
+            continue;
         }
 
-        //  A cut with no note on the line is a note-off for the MIDI side too.
+        // This was a MIDI track a moment ago: let go of its note.
+        if (midiState[trackIndex].activeNote >= 0)
+            midiNoteOff(channel, sampleOffset, outputMidi);
+
         //  A note on a muted track is not played, but a command still reaches
         //  the sound already running, so the track state stays in step.
         const auto playsNote = cell.note >= 0 && !muted;
-
-        if (playsNote)
-        {
-            //  The MIDI note fires at the delayed tick, so what you hear and what
-            //  the host records agree with the audio.
-            const auto delayTicks = command == CmdDelay ? juce::jlimit(0, ft::kTicksPerLine - 1, x) : 0;
-            const auto midiOffset = juce::jlimit(0, juce::jmax(0, blockSize - 1),
-                                                 sampleOffset + juce::roundToInt(delayTicks * framesPerTick));
-
-            outputMidi.addEvent(juce::MidiMessage::noteOn(channel + 1, cell.note,
-                                                          static_cast<juce::uint8>(cell.velocity)), midiOffset);
-            activeMidiNotes[trackIndex] = cell.note;
-        }
 
         auto& engine = engines[trackIndex];
         ft::NoteParams params;
@@ -1175,6 +1281,8 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
         engine.tick(0);
     }
 
+    midiTick(0, sampleOffset, outputMidi);
+
     lineClock = 0.0;
     tickIndex = 0;
     lineActive = true;
@@ -1186,9 +1294,10 @@ void FrankensteinAudioProcessor::stopVoices(juce::MidiBuffer& outputMidi)
     for (int channel = 0; channel < channelCount; ++channel)
     {
         const auto index = static_cast<size_t>(channel);
-        if (activeMidiNotes[index] >= 0)
-            outputMidi.addEvent(juce::MidiMessage::noteOff(channel + 1, activeMidiNotes[index]), 0);
-        activeMidiNotes[index] = -1;
+        midiNoteOff(channel, 0, outputMidi);
+        midiState[index].pendingTick = -1;
+        midiState[index].cutTick = -1;
+        midiState[index].retrigEvery = 0;
         engines[index].reset();
     }
     lastAbsoluteLine = -1;
@@ -1224,6 +1333,38 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         lastAbsoluteLine = -1;
         lastPattern = patternNow;
         lastPatternLength = lengthNow;
+    }
+
+    // MIDI coming in from the host. A MIDI track with REC armed echoes what it hears on
+    // its channel (so you can play it through the synth it feeds) and, while running,
+    // writes the notes into its pattern line.
+    std::array<bool, channelCount> recArmed {};
+    std::array<int, channelCount> recChannel {};
+    auto anyRecArmed = false;
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto index = static_cast<size_t>(channel);
+        recArmed[index] = isMidiTrack(channel)
+                          && parameters.getRawParameterValue(parameterId("midirec", channel))->load() > 0.5f;
+        recChannel[index] = getMidiChannel(channel);
+        anyRecArmed = anyRecArmed || recArmed[index];
+    }
+
+    if (anyRecArmed)
+    {
+        for (const auto metadata : midiMessages)
+        {
+            const auto message = metadata.getMessage();
+            if (message.getChannel() == 0)
+                continue;
+
+            for (int channel = 0; channel < channelCount; ++channel)
+                if (recArmed[static_cast<size_t>(channel)] && message.getChannel() == recChannel[static_cast<size_t>(channel)])
+                {
+                    generatedMidi.addEvent(message, metadata.samplePosition);
+                    break;
+                }
+        }
     }
 
     auto bpm = static_cast<double>(tempoParameter);
@@ -1267,6 +1408,32 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     const auto framesPerLine = samplesPerQuarter / linesPerQuarter;
     const auto framesPerTick = framesPerLine / static_cast<double>(ft::kTicksPerLine);
 
+    // Record: each note lands on the line that was playing when it arrived.
+    if (anyRecArmed)
+    {
+        for (const auto metadata : midiMessages)
+        {
+            const auto message = metadata.getMessage();
+            if (!message.isNoteOn())
+                continue;
+
+            const auto eventPpq = ppqStart + static_cast<double>(metadata.samplePosition) / samplesPerQuarter;
+            const auto absoluteLine = lineForPpq(eventPpq);
+            const auto line = ((absoluteLine % lengthNow) + lengthNow) % lengthNow;
+
+            for (int channel = 0; channel < channelCount; ++channel)
+            {
+                if (!recArmed[static_cast<size_t>(channel)] || message.getChannel() != recChannel[static_cast<size_t>(channel)])
+                    continue;
+
+                auto cell = getCell(patternNow, channel, line);
+                cell.note = message.getNoteNumber();
+                cell.velocity = juce::jmax(1, static_cast<int>(message.getVelocity()));
+                setCell(patternNow, channel, line, cell);
+            }
+        }
+    }
+
     // A time-synced sample reads this every sample, so a tempo change reaches it at once.
     for (auto& engine : engines)
         engine.setTiming(framesPerLine);
@@ -1292,6 +1459,7 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
                 ++tickIndex;
                 for (auto& engine : engines)
                     engine.tick(tickIndex);
+                midiTick(tickIndex, sampleIndex, generatedMidi);
             }
 
             float mixedLeft = 0.0f;
