@@ -285,44 +285,57 @@ void TrackerGrid::paint(juce::Graphics& g)
 {
     updateRepaintTimer();
 
-    const auto bounds = getLocalBounds();
     const auto trackWidth = static_cast<float>(juce::jmax(1, getWidth() - lineNumberWidth))
                           / static_cast<float>(FrankensteinAudioProcessor::channelCount);
 
-    g.fillAll(background);
-    g.setColour(panel);
-    g.fillRect(0, 0, getWidth(), headerHeight);
-    g.setColour(lineColour);
-    g.drawHorizontalLine(headerHeight - 1, 0.0f, static_cast<float>(getWidth()));
+    // Only what is in the clip is drawn. The grid is 128 lines tall but a window shows a
+    // dozen of them, and a repaint of one row should not redraw the rest.
+    const auto clip = g.getClipBounds();
 
-    g.setColour(dimText);
-    g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    g.drawText("LINE", 8, 0, lineNumberWidth - 12, headerHeight, juce::Justification::centredLeft);
+    g.fillAll(background);
+
+    if (clip.getY() < headerHeight)
+    {
+        g.setColour(panel);
+        g.fillRect(0, 0, getWidth(), headerHeight);
+        g.setColour(lineColour);
+        g.drawHorizontalLine(headerHeight - 1, 0.0f, static_cast<float>(getWidth()));
+
+        g.setColour(dimText);
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.drawText("LINE", 8, 0, lineNumberWidth - 12, headerHeight, juce::Justification::centredLeft);
+
+        for (int track = 0; track < FrankensteinAudioProcessor::channelCount; ++track)
+        {
+            const auto x = static_cast<float>(lineNumberWidth) + trackWidth * static_cast<float>(track);
+            const auto trackIndex = static_cast<size_t>(track);
+            const auto sample = processor.getSampleView(track);
+            auto title = sample.name.isNotEmpty() ? sample.name : "EMPTY";
+            title = juce::String(track + 1).paddedLeft('0', 2) + "  " + title;
+            if (sample.settings.reverse)
+                title = title + "  [REV]";
+            g.setColour(track == selectedTrack ? trackColours[trackIndex] : dimText);
+            g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+            g.drawText(title, static_cast<int>(x + 5.0f), 0, juce::jmax(1, static_cast<int>(trackWidth - 10.0f)),
+                       headerHeight, juce::Justification::centredLeft, true);
+        }
+    }
 
     for (int track = 0; track < FrankensteinAudioProcessor::channelCount; ++track)
     {
         const auto x = static_cast<float>(lineNumberWidth) + trackWidth * static_cast<float>(track);
-        const auto trackIndex = static_cast<size_t>(track);
-        const auto sample = processor.getSampleView(track);
-        auto title = sample.name.isNotEmpty() ? sample.name : "EMPTY";
-        if (processor.isMidiTrack(track))
-            title = "MIDI  CH " + juce::String(processor.getMidiChannel(track));
-        title = juce::String(track + 1).paddedLeft('0', 2) + "  " + title;
-        if (sample.settings.reverse && !processor.isMidiTrack(track))
-            title = title + "  [REV]";
-        g.setColour(track == selectedTrack ? trackColours[trackIndex] : dimText);
-        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-        g.drawText(title, static_cast<int>(x + 5.0f), 0, juce::jmax(1, static_cast<int>(trackWidth - 10.0f)),
-                   headerHeight, juce::Justification::centredLeft, true);
-        g.setColour(track == selectedTrack ? trackColours[trackIndex].withAlpha(0.8f) : lineColour);
-        g.drawVerticalLine(static_cast<int>(x), 0.0f, static_cast<float>(bounds.getBottom()));
+        g.setColour(track == selectedTrack ? trackColours[static_cast<size_t>(track)].withAlpha(0.8f) : lineColour);
+        g.drawVerticalLine(static_cast<int>(x), static_cast<float>(clip.getY()), static_cast<float>(clip.getBottom()));
     }
 
     const auto currentPattern = processor.getCurrentPattern();
     const auto patternLength = processor.getPatternLength();
     const auto activeLine = processor.getPlayingLine();
 
-    for (int line = 0; line < FrankensteinAudioProcessor::lineCount; ++line)
+    const auto firstVisible = juce::jmax(0, (clip.getY() - headerHeight) / rowHeight);
+    const auto lastVisible = juce::jmin(FrankensteinAudioProcessor::lineCount - 1, (clip.getBottom() - headerHeight) / rowHeight);
+
+    for (int line = firstVisible; line <= lastVisible; ++line)
     {
         const auto y = headerHeight + line * rowHeight;
         const auto active = line == activeLine;
@@ -471,9 +484,8 @@ void TrackerGrid::mouseDoubleClick(const juce::MouseEvent& event)
 void TrackerGrid::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
 {
     // A plain wheel scrolls the lines (the viewport around the grid does it).
-    // Ctrl+wheel changes the slice of the cell under the mouse, and
-    // Ctrl+Shift+wheel changes its note.
-    if (!(event.mods.isCtrlDown() || event.mods.isCommandDown()))
+    // Shift+wheel changes the note of the cell under the mouse, Ctrl+wheel its slice.
+    if (!(event.mods.isCtrlDown() || event.mods.isCommandDown() || event.mods.isShiftDown()))
     {
         juce::Component::mouseWheelMove(event, wheel);
         return;
@@ -507,12 +519,106 @@ void TrackerGrid::mouseWheelMove(const juce::MouseEvent& event, const juce::Mous
 
 void TrackerGrid::timerCallback()
 {
+    // The playing line moved: only the row it left and the row it reached change.
     const auto line = processor.getPlayingLine();
-    if (line != lastPaintedLine)
-        repaint();
+    if (line == lastPaintedLine)
+        return;
+
+    for (const auto row : { lastPaintedLine, line })
+        if (row >= 0 && row < FrankensteinAudioProcessor::lineCount)
+            repaint(0, headerHeight + row * rowHeight, getWidth(), rowHeight);
+
+    if (line < 0 || lastPaintedLine < 0)
+        repaint();      // playback started or stopped: the whole picture may change
 }
 
 //==============================================================================
+OscilloscopeView::OscilloscopeView(FrankensteinAudioProcessor& processorToUse) : processor(processorToUse)
+{
+    setOpaque(false);
+    startTimerHz(30);
+}
+
+void OscilloscopeView::setTrack(int newTrack)
+{
+    track = juce::jlimit(0, FrankensteinAudioProcessor::channelCount - 1, newTrack);
+    repaint();
+}
+
+void OscilloscopeView::timerCallback()
+{
+    if (!isShowing())
+        return;
+
+    processor.copyScope(track, snapshot.data(), snapshotSize);
+
+    // Quiet and was quiet: nothing to redraw.
+    float peak = 0.0f;
+    for (const auto value : snapshot)
+        peak = juce::jmax(peak, std::abs(value));
+    const auto silent = peak < 0.0005f;
+    if (silent && wasSilent)
+        return;
+    wasSilent = silent;
+
+    // The newest rising zero crossing that still leaves a whole window after it. Searching
+    // back from the newest keeps the picture the most recent sound.
+    start = 0;
+    for (int i = snapshotSize - windowSize - 1; i > 0; --i)
+        if (snapshot[static_cast<size_t>(i - 1)] <= 0.0f && snapshot[static_cast<size_t>(i)] > 0.0f)
+        {
+            start = i;
+            break;
+        }
+
+    repaint();
+}
+
+void OscilloscopeView::paint(juce::Graphics& g)
+{
+    const auto area = getLocalBounds().toFloat();
+    g.setColour(background.withAlpha(0.85f));
+    g.fillRoundedRectangle(area, 4.0f);
+    g.setColour(lineColour);
+    g.drawRoundedRectangle(area.reduced(0.5f), 4.0f, 1.0f);
+
+    const auto inner = area.reduced(4.0f, 5.0f);
+    const auto middle = inner.getCentreY();
+    g.setColour(lineColour.brighter(0.2f));
+    g.drawHorizontalLine(static_cast<int>(middle), inner.getX(), inner.getRight());
+
+    g.setColour(dimText);
+    g.setFont(juce::Font(juce::FontOptions(9.0f)));
+    g.drawText("SCOPE  T" + juce::String(track + 1), getLocalBounds().reduced(6, 2), juce::Justification::topLeft);
+
+    // One min-max line per pixel column, so a window of 1024 samples fits any width.
+    const auto columns = juce::jmax(1, static_cast<int>(inner.getWidth()));
+    const auto half = inner.getHeight() * 0.5f;
+    g.setColour(trackColours[static_cast<size_t>(track)]);
+
+    juce::Path path;
+    for (int column = 0; column < columns; ++column)
+    {
+        const auto from = start + column * windowSize / columns;
+        const auto to = juce::jmin(snapshotSize, start + (column + 1) * windowSize / columns + 1);
+        float low = 1.0f, high = -1.0f;
+        for (int i = from; i < to; ++i)
+        {
+            low = juce::jmin(low, snapshot[static_cast<size_t>(i)]);
+            high = juce::jmax(high, snapshot[static_cast<size_t>(i)]);
+        }
+        if (low > high)
+            low = high = 0.0f;
+
+        const auto x = inner.getX() + static_cast<float>(column);
+        const auto top = middle - juce::jlimit(-1.0f, 1.0f, high) * half;
+        const auto bottom = middle - juce::jlimit(-1.0f, 1.0f, low) * half;
+        path.startNewSubPath(x, top);
+        path.lineTo(x, juce::jmax(bottom, top + 1.0f));
+    }
+    g.strokePath(path, juce::PathStrokeType(1.0f));
+}
+
 SampleWaveformView::SampleWaveformView(FrankensteinAudioProcessor& processorToUse) : processor(processorToUse)
 {
 }
@@ -791,7 +897,7 @@ void SampleWaveformView::paint(juce::Graphics& g)
 
 void SampleWaveformView::timerCallback()
 {
-    if (draggingMarker >= 0)
+    if (draggingMarker >= 0 || !isShowing())
         return;
 
     // Repaint while a slice is sounding so the highlight follows the playhead.
@@ -818,7 +924,7 @@ void SampleWaveformView::timerCallback()
 
 //==============================================================================
 FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinAudioProcessor& processorToUse)
-    : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse), waveform(processorToUse)
+    : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse), waveform(processorToUse), scope(processorToUse)
 {
     // Every control is built from the original palette, then the saved theme is
     // applied at the end. That way a theme is always worked out from the base
@@ -838,6 +944,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     minimiseButton.setColour(juce::TextButton::textColourOffId, textColour);
     minimiseButton.onClick = [this] { toggleMinimised(); };
     addAndMakeVisible(minimiseButton);
+    addAndMakeVisible(scope);
 
     pinButton.setButtonText("ON TOP");
     pinButton.setClickingTogglesState(true);
@@ -863,8 +970,14 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     {
         applyColourTheme(themeBox.getSelectedId() - 1);
         saveColourTheme();
-        for (auto* editor : liveEditors())
-            editor->remapColours();
+
+        // Not inside the combo box's own callback: its colours are about to change, which
+        // makes it rebuild itself. Do it once the callback has returned.
+        juce::MessageManager::callAsync([]
+        {
+            for (auto* editor : liveEditors())
+                editor->remapColours();
+        });
     };
     addAndMakeVisible(themeBox);
 
@@ -999,52 +1112,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         addAndMakeVisible(trackSolos[index]);
         trackSoloAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("solo", track), trackSolos[index]);
 
-        // Audio or MIDI. A MIDI track sends notes to the host on its own channel, and
-        // can record what the host sends it on that channel.
-        trackMidiButtons[index].setButtonText("MIDI");
-        trackMidiButtons[index].setClickingTogglesState(true);
-        trackMidiButtons[index].setTooltip("Off: this track plays its sample.  On: this track sends MIDI notes to the DAW instead");
-        trackMidiButtons[index].setColour(juce::TextButton::buttonColourId, panelRaised);
-        trackMidiButtons[index].setColour(juce::TextButton::buttonOnColourId, trackColours[index].darker(0.5f));
-        trackMidiButtons[index].setColour(juce::TextButton::textColourOffId, dimText);
-        trackMidiButtons[index].setColour(juce::TextButton::textColourOnId, textColour);
-        addAndMakeVisible(trackMidiButtons[index]);
-        trackMidiAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("midi", track), trackMidiButtons[index]);
-        trackMidiButtons[index].onClick = [this] { updateTrackModeControls(); };
-
-        for (int channel = 1; channel <= 16; ++channel)
-            trackMidiChannels[index].addItem("Ch " + juce::String(channel), channel);
-        styleCombo(trackMidiChannels[index]);
-        trackMidiChannels[index].setTooltip("MIDI channel this track sends on, and listens to when recording");
-        addChildComponent(trackMidiChannels[index]);
-        trackMidiChannels[index].onChange = [this, track]
-        {
-            if (updatingTrackModes)
-                return;
-            if (auto* parameter = processor.parameters.getParameter(parameterId("midich", track)))
-            {
-                parameter->beginChangeGesture();
-                parameter->setValueNotifyingHost(parameter->convertTo0to1(static_cast<float>(trackMidiChannels[static_cast<size_t>(track)].getSelectedId())));
-                parameter->endChangeGesture();
-            }
-        };
-
-        trackTestButtons[index].setButtonText(juce::String::fromUTF8("\xe2\x99\xaa"));      // eighth note
-        trackTestButtons[index].setTooltip("Send a test note (C3) on this track's MIDI channel, to check the routing in the DAW");
-        trackTestButtons[index].setColour(juce::TextButton::buttonColourId, panelRaised);
-        trackTestButtons[index].setColour(juce::TextButton::textColourOffId, textColour);
-        addChildComponent(trackTestButtons[index]);
-        trackTestButtons[index].onClick = [this, track] { processor.requestTestNote(track); };
-
-        trackRecButtons[index].setButtonText("REC");
-        trackRecButtons[index].setClickingTogglesState(true);
-        trackRecButtons[index].setTooltip("Record: notes the DAW sends on this track's channel are written into the pattern as it plays, and passed through to the output");
-        trackRecButtons[index].setColour(juce::TextButton::buttonColourId, panelRaised);
-        trackRecButtons[index].setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xffc0392b));
-        trackRecButtons[index].setColour(juce::TextButton::textColourOffId, dimText);
-        trackRecButtons[index].setColour(juce::TextButton::textColourOnId, juce::Colours::white);
-        addChildComponent(trackRecButtons[index]);
-        trackRecAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("midirec", track), trackRecButtons[index]);
         trackGainAttachments[index] = std::make_unique<SliderAttachment>(processor.parameters, parameterId("volume", track), trackGains[index]);
         trackMuteAttachments[index] = std::make_unique<ButtonAttachment>(processor.parameters, parameterId("mute", track), trackMutes[index]);
     }
@@ -1480,6 +1547,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         const auto track = selectedTrackBox.getSelectedId() - 1;
         grid.setSelectedTrack(track);
         waveform.setTrack(track);
+        scope.setTrack(track);
 
         // The slice box follows the newly selected track. Wrapped in the flag so
         // this is not mistaken for the user choosing a slice count - that path
@@ -1573,7 +1641,6 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 
     // Finally the theme: remember every colour as built (the base palette), then
     // tint them all for the saved theme.
-    updateTrackModeControls();
     liveEditors().push_back(this);
     captureBaseColours();
     applyColourTheme(wantedTheme);
@@ -1768,7 +1835,13 @@ void FrankensteinAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 namespace
 {
 //  JUCE keeps a component's colours as properties named "jcclr_" + the colour id in hex.
-void collectColours(juce::Component& component, std::map<std::pair<juce::Component*, int>, juce::Colour>& into)
+//
+//  Only components this editor created are visited. A combo box, slider or list box
+//  builds and throws away helper components of its own (the text label inside a combo
+//  box, the rows of a list) every time one of its colours changes. Remembering those
+//  helpers and touching them later is touching freed memory, so they are left out: the
+//  parent rebuilds them from its own colours.
+void collectColours(juce::Component& component, std::vector<ThemedColour>& into)
 {
     const auto& properties = component.getProperties();
     for (int i = 0; i < properties.size(); ++i)
@@ -1776,10 +1849,18 @@ void collectColours(juce::Component& component, std::map<std::pair<juce::Compone
         const auto name = properties.getName(i).toString();
         if (name.startsWith("jcclr_"))
         {
-            const auto id = name.substring(6).getHexValue32();
-            into[{ &component, id }] = juce::Colour(static_cast<juce::uint32>(static_cast<juce::int64>(properties.getValueAt(i))));
+            ThemedColour entry;
+            entry.component = &component;
+            entry.colourId = name.substring(6).getHexValue32();
+            entry.base = juce::Colour(static_cast<juce::uint32>(static_cast<juce::int64>(properties.getValueAt(i))));
+            into.push_back(entry);
         }
     }
+
+    if (dynamic_cast<juce::ComboBox*>(&component) != nullptr || dynamic_cast<juce::Slider*>(&component) != nullptr
+        || dynamic_cast<juce::ListBox*>(&component) != nullptr || dynamic_cast<juce::Button*>(&component) != nullptr
+        || dynamic_cast<juce::Label*>(&component) != nullptr || dynamic_cast<juce::Viewport*>(&component) != nullptr)
+        return;
 
     for (auto* child : component.getChildren())
         collectColours(*child, into);
@@ -1795,7 +1876,8 @@ void FrankensteinAudioProcessorEditor::captureBaseColours()
 void FrankensteinAudioProcessorEditor::remapColours()
 {
     for (const auto& entry : baseColours)
-        entry.first.first->setColour(entry.first.second, retint(entry.second, currentColourTheme));
+        if (auto* component = entry.component.getComponent())
+            component->setColour(entry.colourId, retint(entry.base, currentColourTheme));
 
     themeBox.setSelectedId(currentColourTheme + 1, juce::dontSendNotification);
     grid.repaint();
@@ -1830,8 +1912,8 @@ void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
 
     sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
     waveform.setTrack(track);
+    scope.setTrack(track);
     refreshSampleControls();
-    updateTrackModeControls();
 
     // The pattern and length come from the parameter tree, which the host has
     // just replaced, so the boxes follow it.
@@ -1870,26 +1952,6 @@ void FrankensteinAudioProcessorEditor::commitCommand()
 
 //  Which extra controls a command has, what they are called and their ranges.
 //  An unused control is hidden. Resetting puts them back to their defaults.
-//  Shows the volume slider on an audio track, or the channel and REC controls on a MIDI track.
-void FrankensteinAudioProcessorEditor::updateTrackModeControls()
-{
-    updatingTrackModes = true;
-    for (int track = 0; track < FrankensteinAudioProcessor::channelCount; ++track)
-    {
-        const auto index = static_cast<size_t>(track);
-        const auto midi = trackMidiButtons[index].getToggleState();
-
-        trackGains[index].setVisible(!midi);
-        trackMidiChannels[index].setVisible(midi);
-        trackRecButtons[index].setVisible(midi);
-        trackTestButtons[index].setVisible(midi);
-        trackMidiChannels[index].setSelectedId(processor.getMidiChannel(track), juce::dontSendNotification);
-    }
-    updatingTrackModes = false;
-
-    grid.repaint();
-}
-
 //  Labels and which time controls apply to the chosen mode.
 void FrankensteinAudioProcessorEditor::updateTimeControls()
 {
@@ -2450,6 +2512,11 @@ void FrankensteinAudioProcessorEditor::resized()
     const auto left = 22;
 
     themeBox.setBounds(getWidth() - 232, 10, 100, 24);
+
+    // The scope sits in the command panel, to the right of the selected-cell label and
+    // above the extra controls (which start at y 340).
+    const auto scopeX = juce::jmax(680, getWidth() - 486);
+    scope.setBounds(scopeX, 288, juce::jmax(120, getWidth() - 230 - scopeX), 48);
     minimiseButton.setBounds(getWidth() - 46, 10, 32, 24);
     pinButton.setBounds(getWidth() - 126, 10, 74, 24);
 
@@ -2493,17 +2560,10 @@ void FrankensteinAudioProcessorEditor::resized()
         const auto index = static_cast<size_t>(track);
         const auto x = viewportX + lineNumberWidth + track * trackWidth;
         trackLabels[index].setBounds(x + 4, 190, 72, 13);
-        trackMidiButtons[index].setBounds(x + trackWidth - 52, 187, 46, 17);
-        trackTestButtons[index].setBounds(x + trackWidth - 78, 187, 22, 17);
         trackMutes[index].setBounds(x + 3, 206, 26, 25);
         trackSolos[index].setBounds(x + 29, 206, 26, 25);
         trackGains[index].setBounds(x + 57, 205, juce::jmax(30, trackWidth - 63), 26);
 
-        // On a MIDI track the volume slider's place holds the channel and REC.
-        const auto midiAreaWidth = juce::jmax(60, trackWidth - 63);
-        const auto recWidth = 38;
-        trackMidiChannels[index].setBounds(x + 57, 206, midiAreaWidth - recWidth - 4, 25);
-        trackRecButtons[index].setBounds(x + 57 + midiAreaWidth - recWidth, 206, recWidth, 25);
     }
 
     clipLabel.setBounds(left, 250, 140, 14);

@@ -124,8 +124,7 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "FrankensteinTracker2"; }
-    // Both directions are declared to the host: MIDI tracks send notes out, and REC takes notes in.
-    bool acceptsMidi() const override { return true; }
+    bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return true; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 5.0; }
@@ -230,21 +229,15 @@ private:
     void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
     bool isTrackAudible(int channel) const;
-    void beginMidiRow(int channel, const Cell& cell, int sampleOffset, juce::MidiBuffer& outputMidi);
-    void midiTick(int tick, int sampleOffset, juce::MidiBuffer& outputMidi);
-    void midiNoteOff(int channel, int sampleOffset, juce::MidiBuffer& outputMidi);
-    void resetMidiState();
 
 public:
     //  Removes the sample from a track (and resets its trim, slices and settings).
     void clearSample(int channel);
 
-    //  Sends a short test note on a MIDI track's channel, to check the routing in the DAW.
-    void requestTestNote(int channel) { if (channel >= 0 && channel < channelCount) testNoteRequested[static_cast<size_t>(channel)].store(true); }
-
-    //  A track either plays its sample or sends MIDI (to the host, on its own channel).
-    bool isMidiTrack(int channel) const;
-    int getMidiChannel(int channel) const;
+    //  The last stretch of one track's output (left + right, halved), newest last, for the
+    //  oscilloscope. Safe to call from the editor while audio runs.
+    static constexpr int scopeSize = 4096;
+    void copyScope(int channel, float* destination, int count) const;
 
     //  Frames in one line at the project tempo (the host's, or the plugin's own), as of the
     //  last block. 0 before the first block has run.
@@ -271,21 +264,29 @@ private:
     double lineClock = 0.0;      // samples since the current line began
     int tickIndex = 0;           // last tick fired in the current line
     bool lineActive = false;     // a line has begun since transport started
-    //  What a MIDI-mode track is doing on the host's MIDI output.
-    struct MidiTrackState
+    //  The note each track last sent to the host's MIDI output (-1 = none).
+    std::array<int, channelCount> activeMidiNotes {};
+    //  Pointers to the parameters the audio thread reads, found once. Looking one up by
+    //  name builds a string, which the audio thread should never do.
+    struct ParameterPointers
     {
-        int activeNote = -1;       // sounding note, -1 = none
-        int channel = 1;           // MIDI channel the sounding note went out on
-        int velocity = 100;
-        int pendingNote = -1;      // a delayed note waiting for its tick
-        int pendingTick = -1;
-        int cutTick = -1;          // note-off at this tick of the line
-        int retrigEvery = 0;       // retrigger every n ticks (0 = off)
+        std::atomic<float>* run = nullptr;
+        std::atomic<float>* hostSync = nullptr;
+        std::atomic<float>* master = nullptr;
+        std::atomic<float>* tempo = nullptr;
+        std::atomic<float>* pattern = nullptr;
+        std::atomic<float>* length = nullptr;
+        std::array<std::atomic<float>*, channelCount> volume {};
+        std::array<std::atomic<float>*, channelCount> mute {};
+        std::array<std::atomic<float>*, channelCount> solo {};
     };
-    std::array<MidiTrackState, channelCount> midiState {};
-    std::array<std::atomic<bool>, channelCount> testNoteRequested {};
+    ParameterPointers parameterPointers;
+    void cacheParameterPointers();
+
     std::array<std::atomic<bool>, channelCount> engineResetRequested {};
-    std::array<int, channelCount> testNoteSamplesLeft {};
+    std::array<std::array<float, scopeSize>, channelCount> scopeRing {};
+    std::array<int, channelCount> scopeHead {};                       // audio thread's own write position
+    std::array<std::atomic<int>, channelCount> scopePublished {};     // where the editor may read up to
     std::atomic<int> playingLine { -1 };
 
     std::array<std::atomic<int>, channelCount> playingSlices {};

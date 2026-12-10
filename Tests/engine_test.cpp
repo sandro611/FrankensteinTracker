@@ -762,8 +762,67 @@ static void testCpuCost()
     CHECK(secs < 2.0, "stretching is slower than real time");
 }
 
+static void testWarpCpu()
+{
+    const auto noise = makeNoise(4.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::TrackEngine tracks[8];
+    for (auto& tr : tracks) tr.prepare(&tables);
+    const double framesPerLine = 5512.5;
+    for (auto& tr : tracks)
+    {
+        auto n = makeNote(noise, -5.0, true);
+        n.timeMode = 2;
+        n.fitLines = 24;
+        tr.setTiming(framesPerLine);
+        tr.processRow(true, n, 0, 0, 0, ft::CommandExtras(), framesPerLine, 0.0, false);
+    }
+    const int frames = static_cast<int>(3.0 * kSR);
+    double sum = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < frames; ++i)
+        for (auto& tr : tracks) { float l = 0, r = 0; tr.render(1.0f, l, r); sum += l; }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("8 warped tracks, 3 s of audio: %.3f s of CPU (%.1f%% of real time)  [%g]\n", secs, secs / 3.0 * 100.0, sum);
+}
+
+static void testPlainCpu()
+{
+    const auto noise = makeNoise(4.0);
+    ft::StretchTables tables;
+    tables.prepare();
+    ft::TrackEngine tracks[8];
+    for (auto& tr : tracks) tr.prepare(&tables);
+    for (auto& tr : tracks)
+    {
+        auto n = makeNote(noise, 3.0, true);
+        tr.processRow(true, n, ft::kVibrato, 4, 4, ft::CommandExtras(), 5512.5, 0.0, false);
+    }
+    const int frames = static_cast<int>(5.0 * kSR);
+    double sum = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < frames; ++i)
+        for (auto& tr : tracks) { float l = 0, r = 0; tr.render(1.0f, l, r); sum += l; }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("8 plain tracks with vibrato, 5 s of audio: %.3f s of CPU (%.2f%% of real time)  [%g]\n", secs, secs / 5.0 * 100.0, sum);
+}
+
+static void testFastTanh()
+{
+    double worst = 0.0;
+    for (int i = -8000; i <= 8000; ++i)
+    {
+        const float x = static_cast<float>(i) / 1000.0f;
+        worst = std::max(worst, static_cast<double>(std::fabs(ft::fastTanh(x) - std::tanh(x))));
+    }
+    std::printf("fastTanh worst error over -8..8: %.2e\n", worst);
+    CHECK(worst < 2e-4, "fastTanh error %g", worst);
+}
+
 int main()
 {
+    testFastTanh();
     testFftRoundTrip();
     testStretchPreservesPitchAndLevel();
     testStretchOnNoiseLevel();
@@ -794,6 +853,8 @@ int main()
     testStretchMonoAndBlur();
     testEffectsDoNotLeakToNextNote();
     testCpuCost();
+    testWarpCpu();
+    testPlainCpu();
 
     if (failures == 0)
         std::printf("\nALL TESTS PASSED\n");

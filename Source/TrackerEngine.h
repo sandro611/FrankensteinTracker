@@ -71,6 +71,20 @@ struct CommandExtras
     int e1 = 0, e2 = 0, e3 = 0, e4 = 0;
 };
 
+//  tanh for the master soft clipper: a rational approximation that is within 1e-4 of
+//  std::tanh and several times cheaper (it runs for every output sample).
+inline float fastTanh(float x)
+{
+    if (x > 4.97f)
+        return 1.0f;
+    if (x < -4.97f)
+        return -1.0f;
+    const float x2 = x * x;
+    const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
+}
+
 struct SampleSource
 {
     const float* left = nullptr;
@@ -88,6 +102,7 @@ public:
     static constexpr int kMinLog2 = 11;   // 2048
     static constexpr int kMaxLog2 = 15;   // 32768
     static constexpr int kNumSizes = kMaxLog2 - kMinLog2 + 1;
+    static constexpr int kPhaseSteps = 4096;      // random phases are picked from this many angles
 
     struct Size
     {
@@ -102,6 +117,12 @@ public:
             return;
 
         const double pi = 3.14159265358979323846;
+        for (int p = 0; p < kPhaseSteps; ++p)
+        {
+            phaseCos[static_cast<size_t>(p)] = static_cast<float>(std::cos(2.0 * pi * p / kPhaseSteps));
+            phaseSin[static_cast<size_t>(p)] = static_cast<float>(std::sin(2.0 * pi * p / kPhaseSteps));
+        }
+
         for (int l = kMinLog2; l <= kMaxLog2; ++l)
         {
             auto& s = sizes[static_cast<size_t>(l - kMinLog2)];
@@ -139,6 +160,8 @@ public:
     }
 
     bool isReady() const { return ready; }
+
+    std::array<float, kPhaseSteps> phaseCos {}, phaseSin {};
 
 private:
     std::array<Size, kNumSizes> sizes;
@@ -200,9 +223,9 @@ public:
             tail[c].assign(maxN / 2, 0.0f);
         }
         mag.assign(maxN / 2 + 1, 0.0f);
+        magRight.assign(maxN / 2 + 1, 0.0f);
         magTmp.assign(maxN / 2 + 1, 0.0f);
         prefix.assign(maxN / 2 + 2, 0.0);
-        phase.assign(maxN / 2 + 1, 0.0f);
     }
 
     bool isAllocated() const { return !re[0].empty(); }
@@ -288,49 +311,71 @@ public:
     static constexpr float kOutputGain = 1.41421356f;
 
 private:
-    float nextRandom()
+    uint32_t nextRandomBits()
     {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        return static_cast<float>(seed & 0xFFFFFFu) / 16777216.0f;
+        return seed;
     }
 
-    float readAt(int channel, double index, bool& inside) const
+    //  Reads one windowed frame from the sample into both channels. The read position moves
+    //  by a fixed step per output sample, so it is advanced by addition and wrapped with a
+    //  compare instead of calling fmod for every sample.
+    void fillWindows(float* left, float* right, bool& inside)
     {
-        const float* data = channel == 0 ? src.left : src.right;
-        const int len = rend - rs;
-        double rel = index - rs;
+        const double dir = reverse ? -1.0 : 1.0;
+        const double step = dir * rate;
+        const double len = static_cast<double>(rend - rs);
+        const float* w = size->window.data();
+        double rel = pos - rs;
 
         if (loop)
         {
-            rel = std::fmod(rel, static_cast<double>(len));
+            rel = std::fmod(rel, len);
             if (rel < 0.0)
                 rel += len;
         }
-        else if (rel < 0.0 || rel >= static_cast<double>(len))
-        {
-            return 0.0f;
-        }
 
-        inside = true;
-        int i0 = static_cast<int>(rel);
-        if (i0 >= len)
-            i0 = len - 1;
-        const float f = static_cast<float>(rel - i0);
-        int i1 = i0 + 1;
-        if (i1 >= len)
-            i1 = loop ? 0 : len - 1;
-        return data[rs + i0] * (1.0f - f) + data[rs + i1] * f;
+        for (int i = 0; i < n; ++i)
+        {
+            double r = rel;
+            rel += step;
+
+            if (loop)
+            {
+                while (r >= len)
+                    r -= len;
+                while (r < 0.0)
+                    r += len;
+            }
+            else if (r < 0.0 || r >= len)
+            {
+                left[i] = 0.0f;
+                right[i] = 0.0f;
+                continue;
+            }
+
+            inside = true;
+            int i0 = static_cast<int>(r);
+            if (i0 >= static_cast<int>(len))
+                i0 = static_cast<int>(len) - 1;
+            const float f = static_cast<float>(r - i0);
+            int i1 = i0 + 1;
+            if (i1 >= static_cast<int>(len))
+                i1 = loop ? 0 : static_cast<int>(len) - 1;
+
+            left[i] = (src.left[rs + i0] * (1.0f - f) + src.left[rs + i1] * f) * w[i];
+            right[i] = (src.right[rs + i0] * (1.0f - f) + src.right[rs + i1] * f) * w[i];
+        }
     }
 
-    //  Box-filters the magnitude spectrum (radius grows with the square of the
-    //  blur amount), then rescales so the energy stays what it was.
-    void blurMagnitudes()
+    //  Box-filters a magnitude spectrum (radius grows with the square of the blur amount),
+    //  then rescales so the energy stays what it was.
+    void blurMagnitudes(float* m)
     {
         const int count = half + 1;
         const int radius = std::max(1, static_cast<int>(std::lround(static_cast<double>(blur) * blur * (n / 64.0))));
-        float* m = mag.data();
         float* out = magTmp.data();
 
         prefix[0] = 0.0;
@@ -355,78 +400,87 @@ private:
             m[k] = out[k] * scale;
     }
 
+    //  One hop. Left and right share their FFTs: the two channels are packed into one
+    //  complex signal (left real, right imaginary), transformed once, pulled apart again by
+    //  symmetry, given random phases, put back together and transformed once more. Two FFTs
+    //  per hop instead of four.
     void generateHop()
     {
-        const double dir = reverse ? -1.0 : 1.0;
-        const double twoPi = 6.283185307179586;
         bool inside = false;
         const float* w = size->window.data();
+        float* A = re[0].data();      // real part: left
+        float* B = im[0].data();      // imaginary part: right
+        float* magL = mag.data();
+        float* magR = magRight.data();
 
-        for (size_t c = 0; c < 2; ++c)
+        fillWindows(A, B, inside);
+        fftTransform(*size, A, B, false);
+
+        const int mask = n - 1;
+        for (int k = 0; k <= half; ++k)
         {
-            float* R = re[c].data();
-            float* I = im[c].data();
+            const float zr = A[k], zi = B[k];
+            const float cr = A[(n - k) & mask], ci = B[(n - k) & mask];     // Z[n-k]
+            const float lr = 0.5f * (zr + cr), li = 0.5f * (zi - ci);       // left  = (Z[k] + conj Z[n-k]) / 2
+            const float rr = 0.5f * (zi + ci), ri = 0.5f * (cr - zr);       // right = (Z[k] - conj Z[n-k]) / 2i
+            magL[k] = std::sqrt(lr * lr + li * li);
+            magR[k] = std::sqrt(rr * rr + ri * ri);
+        }
 
-            for (int i = 0; i < n; ++i)
-            {
-                R[i] = readAt(static_cast<int>(c), pos + dir * static_cast<double>(i) * rate, inside) * w[i];
-                I[i] = 0.0f;
-            }
+        if (blur > 0.0f)
+        {
+            blurMagnitudes(magL);
+            blurMagnitudes(magR);
+        }
 
-            fftTransform(*size, R, I, false);
+        //  Left picks fresh random phases. Right starts from the same ones and drifts away
+        //  from them by (1 - mono): mono 1 = identical, 0 = independent.
+        const float wide = 1.0f - mono;
+        const float* cosTable = tables->phaseCos.data();
+        const float* sinTable = tables->phaseSin.data();
+        constexpr int phaseMask = StretchTables::kPhaseSteps - 1;
 
-            //  Magnitudes only: the phases are thrown away.
-            float* m = mag.data();
-            for (int k = 0; k <= half; ++k)
-                m[k] = std::sqrt(R[k] * R[k] + I[k] * I[k]);
+        A[0] = magL[0];
+        B[0] = magR[0];
+        A[half] = magL[half];
+        B[half] = magR[half];
 
-            if (blur > 0.0f)
-                blurMagnitudes();
+        for (int k = 1; k < half; ++k)
+        {
+            const int angleL = static_cast<int>(nextRandomBits() >> 20) & phaseMask;
+            int angleR = angleL;
+            if (wide > 0.0f)
+                angleR = (angleL + static_cast<int>(wide * static_cast<float>(nextRandomBits() >> 20))) & phaseMask;
 
-            R[0] = m[0];
-            I[0] = 0.0f;
-            R[half] = m[half];
-            I[half] = 0.0f;
+            const float lr = magL[k] * cosTable[angleL], li = magL[k] * sinTable[angleL];
+            const float rr = magR[k] * cosTable[angleR], ri = magR[k] * sinTable[angleR];
 
-            //  Left picks fresh random phases. Right starts from the same ones and
-            //  drifts away from them by (1 - mono): mono 1 = identical, 0 = independent.
-            const float wide = 1.0f - mono;
-            for (int k = 1; k < half; ++k)
-            {
-                float angle;
-                if (c == 0)
-                {
-                    phase[static_cast<size_t>(k)] = static_cast<float>(twoPi) * nextRandom();
-                    angle = phase[static_cast<size_t>(k)];
-                }
-                else
-                {
-                    angle = phase[static_cast<size_t>(k)];
-                    if (wide > 0.0f)
-                        angle += wide * static_cast<float>(twoPi) * nextRandom();
-                }
+            // W = L + iR, with both L and R conjugate-symmetric.
+            A[k] = lr - ri;
+            B[k] = li + rr;
+            A[n - k] = lr + ri;
+            B[n - k] = rr - li;
+        }
 
-                R[k] = m[k] * std::cos(angle);
-                I[k] = m[k] * std::sin(angle);
-                R[n - k] = R[k];
-                I[n - k] = -I[k];
-            }
+        fftTransform(*size, A, B, true);
 
-            fftTransform(*size, R, I, true);
-
-            const float g = kOutputGain / static_cast<float>(n);
-            float* o = outBuf[c].data();
-            float* t = tail[c].data();
+        const float g = kOutputGain / static_cast<float>(n);
+        for (int c = 0; c < 2; ++c)
+        {
+            const float* in = c == 0 ? A : B;
+            float* o = outBuf[static_cast<size_t>(c)].data();
+            float* t = tail[static_cast<size_t>(c)].data();
             for (int i = 0; i < half; ++i)
             {
-                o[i] = t[i] + R[i] * w[i] * g;
-                t[i] = R[half + i] * w[half + i] * g;
+                o[i] = t[i] + in[i] * w[i] * g;
+                t[i] = in[half + i] * w[half + i] * g;
             }
         }
 
         if (!loop && !inside)
             exhausted = true;
 
+        const double dir = reverse ? -1.0 : 1.0;
         if (!freeze)
             pos += dir * static_cast<double>(half) * rate / stretch;
 
@@ -451,7 +505,7 @@ private:
     float blur = 0.0f, mono = 0.0f;
     uint32_t seed = 1u;
     std::array<std::vector<float>, 2> re, im, outBuf, tail;
-    std::vector<float> mag, magTmp, phase;
+    std::vector<float> mag, magRight, magTmp;
     std::vector<double> prefix;
 };
 
@@ -585,15 +639,31 @@ private:
     {
         constexpr int refCount = kHop / 4;
         std::array<float, refCount> ref {};
+
+        //  Every index the search can touch. When all of them lie inside the region (the
+        //  usual case away from the loop point) they are read straight from the arrays;
+        //  otherwise through monoAt, which wraps or returns silence.
+        const long reach = 4L * (refCount - 1);
+        const long lowest = std::min(nominalIndex - 512, target) - (dir < 0 ? reach : 0);
+        const long highest = std::max(nominalIndex + 512, target) + (dir > 0 ? reach : 0);
+        const bool direct = lowest >= rs && highest < re;
+        const float* left = src.left;
+        const float* right = src.right;
+
+        const auto at = [&](long index)
+        {
+            return direct ? 0.5f * (left[index] + right[index]) : monoAt(index);
+        };
+
         for (int j = 0; j < refCount; ++j)
-            ref[static_cast<size_t>(j)] = monoAt(target + static_cast<long>(dir) * 4 * j);
+            ref[static_cast<size_t>(j)] = at(target + static_cast<long>(dir) * 4 * j);
 
         const auto score = [&](long candidate)
         {
             double dot = 0.0, energy = 1.0e-9;
             for (int j = 0; j < refCount; ++j)
             {
-                const double v = monoAt(candidate + static_cast<long>(dir) * 4 * j);
+                const double v = at(candidate + static_cast<long>(dir) * 4 * j);
                 dot += v * ref[static_cast<size_t>(j)];
                 energy += v * v;
             }
@@ -778,6 +848,7 @@ public:
 
         srRatio = p.src.sampleRate / std::max(1.0, p.hostSampleRate);
         pitch = p.pitchSemis;
+        lastSemis = 1.0e30;
         loop = p.loop;
         backwards = p.reverse != ts.reverse;
 
@@ -1022,7 +1093,13 @@ public:
             if (vibPhase > 6.283185307179586)
                 vibPhase -= 6.283185307179586;
         }
-        rate = std::clamp(srRatio * std::exp2(semis / 12.0), 1.0 / 32.0, 16.0);
+
+        //  exp2 is the dearest thing here, and the pitch usually sits still between ticks.
+        if (semis != lastSemis)
+        {
+            lastSemis = semis;
+            rate = std::clamp(srRatio * std::exp2(semis / 12.0), 1.0 / 32.0, 16.0);
+        }
 
         float trem = 1.0f;
         if (tremSpeed > 0 && tremDepth > 0)
@@ -1268,7 +1345,7 @@ private:
     const StretchTables* tables = nullptr;
     uint32_t stretchSeed = 1u;
 
-    double pos = 0.0, rate = 1.0, srRatio = 1.0, pitch = 0.0, arpSemis = 0.0;
+    double pos = 0.0, rate = 1.0, srRatio = 1.0, pitch = 0.0, arpSemis = 0.0, lastSemis = 1.0e30;
     bool loop = true, backwards = false, directDone = false;
 
     int startTick = 0, cutTick = -1;

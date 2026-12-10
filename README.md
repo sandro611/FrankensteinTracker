@@ -6,37 +6,6 @@ Notes run down the screen, tracks run across, and each line carries a note, a
 slice, a velocity and one effect command. Effects are timed
 within the line, so a note can start late or stop early inside its own row.
 
-## MIDI tracks
-
-Every track is either **audio** (plays its sample) or **MIDI**. The **MIDI** button in a
-track's strip switches it. A MIDI track sends its notes to the DAW instead of playing a
-sample, so you can drive any synth from the tracker: route the plugin's MIDI output to
-the instrument you want.
-
-- **Channel:** the dropdown in the strip (where the volume slider was) sets the MIDI
-  channel the track sends on, and listens on.
-- **Notes:** a note sounds until the next note on that track or a **Cut** (`C00` on a
-  line ends it). The velocity column is the MIDI velocity.
-- **Effects on MIDI tracks:** `D` delays the note by ticks, `C` ends it after `x` ticks,
-  `R` retriggers it every `x` ticks, `L` sends channel volume (CC 7) and `8` sends pan
-  (CC 10). The sample effects (stretch, slides and so on) do nothing on a MIDI track.
-- **Receiving: REC.** Arm **REC** on a MIDI track and the notes the DAW sends to the
-  plugin on that track's channel are written into its pattern, on the line that was
-  playing when each note arrived, while the pattern runs. They are also passed through
-  to the output, so you hear what you play. Send the DAW's keyboard to the plugin and
-  set the track to the channel the keyboard uses (usually 1).
-- Mute and solo work on MIDI tracks too. Audio tracks no longer send MIDI.
-- **Test note:** the note button in a MIDI track's strip sends a short C3 on its
-  channel, even with the transport stopped. Use it to check the routing.
-
-**Getting the MIDI into the DAW.** The plugin declares both a MIDI input and a MIDI
-output. In **Bitwig**, on the track that should receive the notes, open its note input
-chooser and pick the track the tracker is on; the plugin's note output is in that
-track's submenu. Other hosts route plugin MIDI output in their own way (in Reaper, for
-example, through a send of the MIDI). The plugin cannot appear as a hardware-style MIDI
-port such as `FLOW 8 MIDI IN`: those are drivers, not something a plugin can create on
-Windows (a tool such as loopMIDI would be needed for that).
-
 ## Clear sample
 
 **CLEAR SAMPLE** (next to LOAD SAMPLE) removes the sample from the selected track and
@@ -162,6 +131,12 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 `Delete` or `Backspace` clears the selected cell (the note and its effect).
 `Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
 
+## Oscilloscope
+
+The small scope in the command panel shows the output of the selected track and follows
+the track selection. It waits for a rising zero crossing, so a steady tone holds still,
+and it flattens when the transport stops.
+
 ## Colour themes
 
 The **theme** dropdown (top right) tints the whole interface: Yellow, Blue, Red,
@@ -177,8 +152,8 @@ host parameters, so they can be automated and are saved with the project.
 
 ## Mouse
 
-- **Wheel** over the grid scrolls the lines. **Ctrl+wheel** changes the slice of the
-  cell under the mouse, **Ctrl+Shift+wheel** its note.
+- **Wheel** over the grid scrolls the lines. **Shift+wheel** changes the note of the
+  cell under the mouse and **Ctrl+wheel** its slice.
 - **Double-click** any slider to put it back to its starting value (the effect
   sliders go to 0).
 - **Drop audio files** (wav, aif, flac, ogg, mp3) onto the window to load them: over a

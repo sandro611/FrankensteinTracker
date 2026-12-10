@@ -1,6 +1,6 @@
 #pragma once
 
-#include <map>
+#include <vector>
 
 #include "Processor.h"
 #include "Shared.h"
@@ -116,6 +116,39 @@ private:
     FrankensteinAudioProcessor& processor;
 };
 
+//  One colour of one control, as the control was built (the base palette), so a theme
+//  can always be worked out from the original and never from an already tinted colour.
+struct ThemedColour
+{
+    juce::Component::SafePointer<juce::Component> component;
+    int colourId = 0;
+    juce::Colour base;
+};
+
+// A small oscilloscope on the selected track's output. It waits for a rising zero crossing
+// so a steady tone holds still on screen.
+class OscilloscopeView final : public juce::Component, private juce::Timer
+{
+public:
+    explicit OscilloscopeView(FrankensteinAudioProcessor& processorToUse);
+    ~OscilloscopeView() override { stopTimer(); }
+
+    void setTrack(int newTrack);
+    void paint(juce::Graphics& graphics) override;
+
+private:
+    void timerCallback() override;
+
+    static constexpr int snapshotSize = 2048;
+    static constexpr int windowSize = 1024;
+
+    FrankensteinAudioProcessor& processor;
+    int track = 0;
+    int start = 0;
+    bool wasSilent = true;
+    std::array<float, snapshotSize> snapshot {};
+};
+
 class FrankensteinAudioProcessorEditor final : public juce::AudioProcessorEditor,
                                                public juce::FileDragAndDropTarget
 {
@@ -163,7 +196,6 @@ private:
     void refreshEverythingFromProcessor();
     void refreshCommandPanel();
     void commitCommand();
-    void updateTrackModeControls();
     void updateTimeControls();
     void applyAlwaysOnTop();
     void captureBaseColours();
@@ -182,6 +214,7 @@ private:
     TrackerGrid grid;
     juce::Viewport trackerViewport;
     SampleWaveformView waveform;
+    OscilloscopeView scope;
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<juce::FileChooser> libraryChooser;
     std::unique_ptr<juce::FileChooser> patternChooser;
@@ -198,7 +231,7 @@ private:
     juce::ComboBox noteInputBox;
 
     juce::ComboBox themeBox;
-    std::map<std::pair<juce::Component*, int>, juce::Colour> baseColours;
+    std::vector<ThemedColour> baseColours;
     juce::TextButton minimiseButton;
     juce::TextButton pinButton;
     bool minimised = false;
@@ -283,13 +316,6 @@ private:
     std::array<juce::Slider, FrankensteinAudioProcessor::channelCount> trackGains;
     std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackMutes;
     std::array<juce::ToggleButton, FrankensteinAudioProcessor::channelCount> trackSolos;
-    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackMidiButtons;
-    std::array<juce::ComboBox, FrankensteinAudioProcessor::channelCount> trackMidiChannels;
-    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackRecButtons;
-    std::array<juce::TextButton, FrankensteinAudioProcessor::channelCount> trackTestButtons;
-    std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackMidiAttachments;
-    std::array<std::unique_ptr<ButtonAttachment>, FrankensteinAudioProcessor::channelCount> trackRecAttachments;
-    bool updatingTrackModes = false;
     std::unique_ptr<ComboAttachment> patternAttachment;
     std::unique_ptr<ComboAttachment> lengthAttachment;
     std::unique_ptr<ButtonAttachment> runAttachment;
