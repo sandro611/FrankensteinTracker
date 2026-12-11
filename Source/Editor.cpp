@@ -1278,7 +1278,7 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
 
     trackerViewport.setViewedComponent(&grid, false);
     trackerViewport.setScrollBarsShown(true, false);
-    trackerViewport.setScrollOnDragEnabled(false);
+    trackerViewport.setScrollOnDragMode(juce::Viewport::ScrollOnDragMode::never);
     trackerViewport.setSingleStepSizes(24, 48);       // one wheel notch = two lines
     addAndMakeVisible(trackerViewport);
     addAndMakeVisible(waveform);

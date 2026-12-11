@@ -13,6 +13,28 @@ const FxPanel::ParamSpec kParams[5] = {
     { "MAKEUP", -12.0, 24.0, 0.1, 0.0, 0.0, " dB" }
 };
 
+const FxPanel::ParamSpec kSatParams[5] = {
+    { "DRIVE", 0.0, 36.0, 0.1, 6.0, 0.0, " dB" },
+    { "WARMTH (EVEN HARMONICS)", 0.0, 100.0, 1.0, 0.0, 0.0, " %" },
+    { "TONE (LOW-PASS)", 500.0, 20000.0, 1.0, 12000.0, 4000.0, " Hz" },
+    { "MIX", 0.0, 100.0, 1.0, 100.0, 0.0, " %" },
+    { "OUTPUT", -24.0, 12.0, 0.1, 0.0, 0.0, " dB" }
+};
+const FxPanel::ParamSpec kEchoParams[5] = {
+    { "TIME", 5.0, 2000.0, 1.0, 350.0, 300.0, " ms" },
+    { "TIME IN LINES", 1.0, 16.0, 1.0, 3.0, 0.0, " lines" },
+    { "FEEDBACK", 0.0, 95.0, 1.0, 40.0, 0.0, " %" },
+    { "TONE (REPEATS GET DARKER)", 500.0, 20000.0, 1.0, 6000.0, 4000.0, " Hz" },
+    { "MIX", 0.0, 100.0, 1.0, 30.0, 0.0, " %" }
+};
+const FxPanel::ParamSpec kReverbParams[5] = {
+    { "SIZE", 0.0, 100.0, 1.0, 50.0, 0.0, " %" },
+    { "DAMPING (HIGHS DIE FASTER)", 0.0, 100.0, 1.0, 50.0, 0.0, " %" },
+    { "PRE-DELAY", 0.0, 150.0, 1.0, 10.0, 0.0, " ms" },
+    { "WIDTH", 0.0, 100.0, 1.0, 100.0, 0.0, " %" },
+    { "MIX", 0.0, 100.0, 1.0, 25.0, 0.0, " %" }
+};
+
 juce::String formatFreq(double f)
 {
     if (f >= 1000.0)
@@ -371,7 +393,132 @@ FxPanel::FxPanel(FrankensteinAudioProcessor& processorToUse) : processor(process
         };
     }
 
+    // ---- The page switch, the track's own output, and page 2 ----------------------------------
+    for (auto* button : { &eqPageButton, &fxPageButton })
+    {
+        styleFxButton(*button, true);
+        addAndMakeVisible(*button);
+    }
+    eqPageButton.onClick = [this] { showPage(0); };
+    fxPageButton.onClick = [this] { showPage(1); };
+
+    styleFxButton(ownOutputButton, true);
+    ownOutputButton.setTooltip("Send this track only to its own output (\"Track n\" in your DAW) and take it out of the main mix. "
+                               "Needs that output switched on in the DAW; otherwise the track stays in the main mix");
+    addAndMakeVisible(ownOutputButton);
+    ownOutputButton.onClick = [this]
+    {
+        if (updating)
+            return;
+        if (auto* parameter = processor.parameters.getParameter("direct" + juce::String(track + 1)))
+        {
+            parameter->beginChangeGesture();
+            parameter->setValueNotifyingHost(ownOutputButton.getToggleState() ? 1.0f : 0.0f);
+            parameter->endChangeGesture();
+        }
+    };
+
+    styleFxButton(resetEffectsButton, false);
+    addAndMakeVisible(resetEffectsButton);
+    resetEffectsButton.onClick = [this] { current.resetEffects(); commit(); };
+
+    for (auto* button : { &satOnButton, &echoOnButton, &reverbOnButton, &echoSyncButton, &echoPingPongButton })
+    {
+        styleFxButton(*button, true);
+        addAndMakeVisible(*button);
+    }
+    satOnButton.setTooltip("Soft-clipping distortion. Runs at twice the sample rate so it does not alias");
+    echoOnButton.setTooltip("Stereo delay. After the compressor, before the reverb");
+    reverbOnButton.setTooltip("Reverb. The last effect in the chain");
+    echoSyncButton.setTooltip("On: the echo time is a number of tracker lines, so it follows the tempo. Off: the time is in milliseconds");
+    echoPingPongButton.setTooltip("The repeats bounce between left and right");
+
+    satOnButton.onClick = [this] { if (!updating) { current.sat.on = satOnButton.getToggleState(); commit(false); } };
+    echoOnButton.onClick = [this] { if (!updating) { current.echo.on = echoOnButton.getToggleState(); commit(false); } };
+    reverbOnButton.onClick = [this] { if (!updating) { current.reverb.on = reverbOnButton.getToggleState(); commit(false); } };
+    echoSyncButton.onClick = [this] { if (!updating) { current.echo.sync = echoSyncButton.getToggleState(); commit(); } };
+    echoPingPongButton.onClick = [this] { if (!updating) { current.echo.pingPong = echoPingPongButton.getToggleState(); commit(false); } };
+
+    const auto setUp = [this](auto& sliders, auto& labels, const ParamSpec* specs, auto onChange)
+    {
+        for (size_t i = 0; i < effectParams; ++i)
+        {
+            auto& slider = sliders[i];
+            slider.setRange(specs[i].minimum, specs[i].maximum, specs[i].step);
+            if (specs[i].skewMidPoint > specs[i].minimum && specs[i].skewMidPoint < specs[i].maximum)
+                slider.setSkewFactorFromMidPoint(specs[i].skewMidPoint);
+            slider.setDoubleClickReturnValue(true, specs[i].defaultValue);
+            styleFxSlider(slider);
+            addAndMakeVisible(slider);
+            styleFxLabel(labels[i]);
+            addAndMakeVisible(labels[i]);
+            slider.onValueChange = [this, i, onChange, &sliders]
+            {
+                if (updating)
+                    return;
+                onChange(i, static_cast<float>(sliders[i].getValue()));
+                commit(false);
+            };
+        }
+    };
+
+    setUp(satSliders, satLabels, kSatParams, [this](size_t i, float v)
+    {
+        auto& s = current.sat;
+        switch (i) { case 0: s.drive = v; break; case 1: s.warmth = v; break; case 2: s.tone = v; break; case 3: s.mix = v; break; default: s.output = v; break; }
+    });
+    setUp(echoSliders, echoLabels, kEchoParams, [this](size_t i, float v)
+    {
+        auto& e = current.echo;
+        switch (i) { case 0: e.timeMs = v; break; case 1: e.lines = juce::roundToInt(v); break; case 2: e.feedback = v; break; case 3: e.tone = v; break; default: e.mix = v; break; }
+    });
+    setUp(reverbSliders, reverbLabels, kReverbParams, [this](size_t i, float v)
+    {
+        auto& r = current.reverb;
+        switch (i) { case 0: r.size = v; break; case 1: r.damping = v; break; case 2: r.preDelay = v; break; case 3: r.width = v; break; default: r.mix = v; break; }
+    });
+
+    // Which controls belong to which page.
+    for (auto* component : std::initializer_list<juce::Component*> { graph.get(), &eqOnButton, &compOnButton, &resetEqButton, &resetCompButton,
+                                                                      &bandLabel, &freqLabel, &gainLabel, &qLabel, &freqSlider, &gainSlider, &qSlider })
+        pageOne.push_back(component);
+    for (size_t i = 0; i < crossoverSliders.size(); ++i)
+    {
+        pageOne.push_back(&crossoverSliders[i]);
+        pageOne.push_back(&crossoverLabels[i]);
+    }
+    for (size_t band = 0; band < fx::kCompBands; ++band)
+    {
+        pageOne.push_back(&bypassButtons[band]);
+        for (size_t param = 0; param < paramsPerBand; ++param)
+        {
+            pageOne.push_back(&compSliders[band][param]);
+            pageOne.push_back(&compLabels[band][param]);
+        }
+    }
+
+    for (auto* component : std::initializer_list<juce::Component*> { &resetEffectsButton, &satOnButton, &echoOnButton, &reverbOnButton, &echoSyncButton, &echoPingPongButton })
+        pageTwo.push_back(component);
+    for (size_t i = 0; i < effectParams; ++i)
+        for (auto* component : std::initializer_list<juce::Component*> { &satSliders[i], &satLabels[i], &echoSliders[i], &echoLabels[i], &reverbSliders[i], &reverbLabels[i] })
+            pageTwo.push_back(component);
+
     setTrack(0);
+    showPage(0);
+}
+
+void FxPanel::showPage(int newPage)
+{
+    page = juce::jlimit(0, 1, newPage);
+    for (auto* component : pageOne)
+        component->setVisible(page == 0);
+    for (auto* component : pageTwo)
+        component->setVisible(page == 1);
+
+    eqPageButton.setToggleState(page == 0, juce::dontSendNotification);
+    fxPageButton.setToggleState(page == 1, juce::dontSendNotification);
+    refreshControls();       // also decides whether the echo shows its time or its line count
+    repaint();
 }
 
 FxPanel::~FxPanel()
@@ -445,6 +592,35 @@ void FxPanel::refreshControls()
         bypassButtons[i].setToggleState(b.bypass, juce::dontSendNotification);
     }
 
+    // Page 2
+    satOnButton.setToggleState(current.sat.on, juce::dontSendNotification);
+    echoOnButton.setToggleState(current.echo.on, juce::dontSendNotification);
+    reverbOnButton.setToggleState(current.reverb.on, juce::dontSendNotification);
+    echoSyncButton.setToggleState(current.echo.sync, juce::dontSendNotification);
+    echoPingPongButton.setToggleState(current.echo.pingPong, juce::dontSendNotification);
+
+    const auto& sat = current.sat;
+    const std::array<double, effectParams> satValues { sat.drive, sat.warmth, sat.tone, sat.mix, sat.output };
+    const auto& echo = current.echo;
+    const std::array<double, effectParams> echoValues { echo.timeMs, static_cast<double>(echo.lines), echo.feedback, echo.tone, echo.mix };
+    const auto& reverb = current.reverb;
+    const std::array<double, effectParams> reverbValues { reverb.size, reverb.damping, reverb.preDelay, reverb.width, reverb.mix };
+    for (size_t i = 0; i < effectParams; ++i)
+    {
+        satSliders[i].setValue(satValues[i], juce::dontSendNotification);
+        echoSliders[i].setValue(echoValues[i], juce::dontSendNotification);
+        reverbSliders[i].setValue(reverbValues[i], juce::dontSendNotification);
+    }
+
+    // The echo shows its time in milliseconds, or in lines when it is synced.
+    echoSliders[0].setVisible(page == 1 && !echo.sync);
+    echoLabels[0].setVisible(page == 1 && !echo.sync);
+    echoSliders[1].setVisible(page == 1 && echo.sync);
+    echoLabels[1].setVisible(page == 1 && echo.sync);
+
+    if (auto* direct = processor.parameters.getRawParameterValue("direct" + juce::String(track + 1)))
+        ownOutputButton.setToggleState(direct->load() > 0.5f, juce::dontSendNotification);
+
     updating = false;
     refreshLabels();
     repaint();
@@ -472,6 +648,17 @@ void FxPanel::refreshLabels()
             compLabels[i][p].setText(juce::String(kParams[p].name) + "   " + juce::String(value, p == 3 ? 0 : 1) + kParams[p].suffix,
                                      juce::dontSendNotification);
         }
+
+    const auto describe = [](const ParamSpec& spec, double value)
+    {
+        return juce::String(spec.name) + "   " + juce::String(value, spec.step >= 1.0 ? 0 : 1) + spec.suffix;
+    };
+    for (size_t i = 0; i < effectParams; ++i)
+    {
+        satLabels[i].setText(describe(kSatParams[i], satSliders[i].getValue()), juce::dontSendNotification);
+        echoLabels[i].setText(describe(kEchoParams[i], echoSliders[i].getValue()), juce::dontSendNotification);
+        reverbLabels[i].setText(describe(kReverbParams[i], reverbSliders[i].getValue()), juce::dontSendNotification);
+    }
 
     // Names of the bands follow the crossovers.
     repaint(bandHeaders[0].getUnion(bandHeaders[3]));
@@ -510,6 +697,25 @@ void FxPanel::paint(juce::Graphics& g)
     g.setFont(juce::Font(juce::FontOptions(15.0f, juce::Font::bold)));
     g.drawText("TRACK FX", 16, 10, 100, 28, juce::Justification::centredLeft);
 
+    if (page == 1)
+    {
+        static const char* titles[3] = { "SATURATION", "ECHO", "REVERB" };
+        for (size_t i = 0; i < 3; ++i)
+        {
+            g.setColour(background.withAlpha(0.7f));
+            g.fillRoundedRectangle(effectHeaders[i].toFloat(), 3.0f);
+            g.setColour(accent);
+            g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+            g.drawText(titles[i], effectHeaders[i].reduced(8, 0), juce::Justification::centredLeft);
+        }
+
+        g.setColour(dimText);
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.drawText("SIGNAL ORDER   EQ  >  saturation  >  compressor  >  echo  >  reverb      (each effect has its own switch, and every track has its own settings)",
+                   orderNoteArea, juce::Justification::centredLeft);
+        return;
+    }
+
     g.setColour(dimText);
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
     g.drawText("GRAPHIC EQ   -   drag a point (Shift: gain only, Ctrl: frequency only), wheel changes its width, double-click resets it",
@@ -543,15 +749,25 @@ void FxPanel::resized()
     auto top = bounds.removeFromTop(28);
     top.removeFromLeft(104);
     trackBox.setBounds(top.removeFromLeft(110));
-    top.removeFromLeft(12);
-    eqOnButton.setBounds(top.removeFromLeft(84));
-    top.removeFromLeft(8);
-    compOnButton.setBounds(top.removeFromLeft(140));
-    top.removeFromLeft(8);
-    resetEqButton.setBounds(top.removeFromLeft(100));
-    top.removeFromLeft(8);
-    resetCompButton.setBounds(top.removeFromLeft(150));
+    top.removeFromLeft(14);
+    eqPageButton.setBounds(top.removeFromLeft(150));
+    top.removeFromLeft(6);
+    fxPageButton.setBounds(top.removeFromLeft(210));
+    top.removeFromLeft(14);
+    ownOutputButton.setBounds(top.removeFromLeft(120));
     closeButton.setBounds(top.removeFromRight(84));
+
+    // The second row holds the switches of the page that is showing.
+    bounds.removeFromTop(6);
+    auto switches = bounds.removeFromTop(26);
+    eqOnButton.setBounds(switches.removeFromLeft(84));
+    switches.removeFromLeft(8);
+    compOnButton.setBounds(switches.removeFromLeft(140));
+    switches.removeFromLeft(8);
+    resetEqButton.setBounds(switches.removeFromLeft(100));
+    switches.removeFromLeft(8);
+    resetCompButton.setBounds(switches.removeFromLeft(150));
+    resetEffectsButton.setBounds(eqOnButton.getX(), eqOnButton.getY(), 130, eqOnButton.getHeight());
 
     bounds.removeFromTop(10);
     eqTitleArea = bounds.removeFromTop(16);
@@ -606,4 +822,51 @@ void FxPanel::resized()
         }
         bypassButtons[band].setBounds(column.removeFromTop(24));
     }
+
+    // ---- Page 2: three columns --------------------------------------------------------------
+    auto area = getLocalBounds().reduced(14, 10);
+    area.removeFromTop(28 + 6 + 26 + 10);
+    orderNoteArea = area.removeFromBottom(18);
+    const auto columnWidthTwo = (area.getWidth() - 2 * 16) / 3;
+
+    const auto placeColumn = [&](size_t index, juce::TextButton& onButton, auto& labels, auto& sliders, bool echoColumn)
+    {
+        auto column = area.removeFromLeft(columnWidthTwo);
+        area.removeFromLeft(16);
+
+        effectHeaders[index] = column.removeFromTop(30);
+        onButton.setBounds(effectHeaders[index].reduced(6, 3).removeFromRight(140));
+        column.removeFromTop(8);
+
+        if (echoColumn)
+        {
+            auto toggles = column.removeFromTop(26);
+            echoSyncButton.setBounds(toggles.removeFromLeft(toggles.getWidth() / 2 - 4));
+            toggles.removeFromLeft(8);
+            echoPingPongButton.setBounds(toggles);
+        }
+        else
+        {
+            column.removeFromTop(26);
+        }
+        column.removeFromTop(8);
+
+        // The echo's time and its line count share one slot; only one is showing.
+        for (size_t i = 0; i < effectParams; ++i)
+        {
+            if (echoColumn && i == 1)
+            {
+                labels[1].setBounds(labels[0].getBounds());
+                sliders[1].setBounds(sliders[0].getBounds());
+                continue;
+            }
+            labels[i].setBounds(column.removeFromTop(13));
+            sliders[i].setBounds(column.removeFromTop(22));
+            column.removeFromTop(10);
+        }
+    };
+
+    placeColumn(0, satOnButton, satLabels, satSliders, false);
+    placeColumn(1, echoOnButton, echoLabels, echoSliders, true);
+    placeColumn(2, reverbOnButton, reverbLabels, reverbSliders, false);
 }

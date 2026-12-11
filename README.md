@@ -152,6 +152,27 @@ saved with the project. The track dropdown in the panel switches tracks.
   switches it; it is off by default.
 - **RESET EQ** and **RESET COMPRESSOR** put the selected track's settings back to default.
 
+**SATURATION, ECHO, REVERB** is the panel's second page. The signal order is EQ, saturation,
+compressor, echo, reverb. Each has its own switch and mix, per track like the rest.
+
+- **Saturation**: a tanh soft clipper with drive, warmth (leans the curve to one side for
+  even harmonics), a tone low-pass, mix and output level. It runs at twice the sample rate,
+  so the harmonics it makes do not fold back as aliasing (measured: 96 dB down against 16 dB
+  for a plain shaper). It adds 15 samples of latency to its own track, with the dry signal
+  delayed to match.
+- **Echo**: a stereo delay with feedback, a tone control that darkens each repeat, ping-pong,
+  and mix. The time is in milliseconds, or, with **SYNC TO LINES**, a number of tracker
+  lines (1 to 16), so it follows the tempo.
+- **Reverb**: size, damping, pre-delay, width and mix. A classic Schroeder/Freeverb
+  design: clear and smooth, not a replica of a hardware plate or hall.
+- **Tails**: echo and reverb keep ringing out when you press stop.
+
+**OWN OUTPUT** (top of the panel): every track also has an audio output of its own, "Track 1"
+to "Track 8", that your DAW can route to a mixer channel. They are off until the DAW
+switches them on. A track's output carries its audio after volume, mute, solo and all its
+effects, but before the master level. With OWN OUTPUT on, the track is taken out of the
+main mix so it is not heard twice.
+
 This module (`Source/TrackFx.h`) is separate from the sample engine and has its own tests.
 
 ## Oscilloscope

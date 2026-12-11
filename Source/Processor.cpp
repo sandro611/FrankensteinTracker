@@ -47,8 +47,19 @@ juce::String parameterId(const juce::String& prefix, int index)
 constexpr double linesPerQuarter = 4.0;
 }
 
+//  The main stereo output carries the mix. Each track also has an output of its own
+//  ("Track 1" to "Track 8") that the host can route to a mixer channel. They start switched
+//  off; the host turns on the ones it uses.
+juce::AudioProcessor::BusesProperties FrankensteinAudioProcessor::makeBusesProperties()
+{
+    auto buses = BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true);
+    for (int channel = 0; channel < channelCount; ++channel)
+        buses = buses.withOutput("Track " + juce::String(channel + 1), juce::AudioChannelSet::stereo(), false);
+    return buses;
+}
+
 FrankensteinAudioProcessor::FrankensteinAudioProcessor()
-    : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+    : AudioProcessor(makeBusesProperties()),
       parameters(*this, nullptr, "FRANKENSTEIN", createParameterLayout())
 {
     cacheParameterPointers();
@@ -101,6 +112,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
                                                                NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.85f));
         layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("mute", channel), 1 },
                                                               "Track " + String(channel + 1) + " mute", false));
+        layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("direct", channel), 1 },
+                                                              "Track " + String(channel + 1) + " own output only", false));
         layout.push_back(std::make_unique<AudioParameterBool>(ParameterID { parameterId("solo", channel), 1 },
                                                               "Track " + String(channel + 1) + " solo", false));
     }
@@ -145,6 +158,7 @@ void FrankensteinAudioProcessor::cacheParameterPointers()
         cache.volume[index] = parameters.getRawParameterValue(parameterId("volume", channel));
         cache.mute[index] = parameters.getRawParameterValue(parameterId("mute", channel));
         cache.solo[index] = parameters.getRawParameterValue(parameterId("solo", channel));
+        cache.direct[index] = parameters.getRawParameterValue(parameterId("direct", channel));
     }
 }
 
@@ -258,7 +272,17 @@ void FrankensteinAudioProcessor::releaseResources()
 bool FrankensteinAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
     const auto output = layouts.getMainOutputChannelSet();
-    return output == juce::AudioChannelSet::mono() || output == juce::AudioChannelSet::stereo();
+    if (output != juce::AudioChannelSet::mono() && output != juce::AudioChannelSet::stereo())
+        return false;
+
+    // The track outputs are off, mono or stereo.
+    for (int bus = 1; bus < layouts.outputBuses.size(); ++bus)
+    {
+        const auto set = layouts.outputBuses[bus];
+        if (!set.isDisabled() && set != juce::AudioChannelSet::mono() && set != juce::AudioChannelSet::stereo())
+            return false;
+    }
+    return true;
 }
 
 int FrankensteinAudioProcessor::getCurrentPattern() const
@@ -1138,7 +1162,7 @@ bool FrankensteinAudioProcessor::isTrackAudible(int channel) const
     return !anySolo || parameterPointers.solo[index]->load() > 0.5f;
 }
 
-void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, int blockSize,
+void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, int blockFrames,
                                            juce::MidiBuffer& outputMidi, double framesPerLine)
 {
     const auto patternIndex = getCurrentPattern();
@@ -1178,7 +1202,7 @@ void FrankensteinAudioProcessor::beginLine(int absoluteLine, int sampleOffset, i
             //  The MIDI note fires at the delayed tick, so what you hear and what
             //  the host records agree with the audio.
             const auto delayTicks = command == CmdDelay ? juce::jlimit(0, ft::kTicksPerLine - 1, x) : 0;
-            const auto midiOffset = juce::jlimit(0, juce::jmax(0, blockSize - 1),
+            const auto midiOffset = juce::jlimit(0, juce::jmax(0, blockFrames - 1),
                                                  sampleOffset + juce::roundToInt(delayTicks * framesPerTick));
 
             outputMidi.addEvent(juce::MidiMessage::noteOn(channel + 1, cell.note,
@@ -1294,6 +1318,81 @@ void FrankensteinAudioProcessor::stopVoices(juce::MidiBuffer& outputMidi)
         playingSlices[static_cast<size_t>(channel)].store(-1, std::memory_order_relaxed);
 }
 
+//  The end of a block: each track's collected audio goes through its own effects, feeds the
+//  oscilloscope, and is sent to its own output (if the host uses it) and to the main mix.
+void FrankensteinAudioProcessor::finishBlock(juce::AudioBuffer<float>& buffer, int sampleCount, float master)
+{
+    std::array<bool, channelCount> ownOutput {};
+
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto index = static_cast<size_t>(channel);
+        syncTrackFx(channel);
+        fxUnits[index].setLineLength(fxFramesPerLine);
+
+        float* left = trackBuffers[index * 2].data();
+        float* right = trackBuffers[index * 2 + 1].data();
+
+        if (fxUnits[index].isActive())
+        {
+            fxUnits[index].process(left, right, sampleCount);
+            for (int band = 0; band < fx::kCompBands; ++band)
+                gainReduction[index][static_cast<size_t>(band)].store(fxUnits[index].gainReductionDb(band), std::memory_order_relaxed);
+        }
+        else
+        {
+            for (auto& meter : gainReduction[index])
+                meter.store(0.0f, std::memory_order_relaxed);
+        }
+
+        // The scope shows the track as it leaves its effects.
+        auto head = scopeHead[index];
+        for (int i = 0; i < sampleCount; ++i)
+        {
+            scopeRing[index][static_cast<size_t>(head)] = 0.5f * (left[i] + right[i]);
+            head = (head + 1) & (scopeSize - 1);
+        }
+        scopeHead[index] = head;
+        scopePublished[index].store(head, std::memory_order_release);
+
+        // The track's own output: its audio after volume, mute, solo and effects (not the master
+        // level or the soft clip). Only if the host has switched that output on.
+        if (auto* bus = getBus(false, 1 + channel); bus != nullptr && bus->isEnabled() && bus->getNumberOfChannels() > 0)
+        {
+            auto trackOutput = getBusBuffer(buffer, false, 1 + channel);
+            trackOutput.copyFrom(0, 0, left, sampleCount);
+            if (trackOutput.getNumChannels() > 1)
+                trackOutput.copyFrom(1, 0, right, sampleCount);
+
+            // "Own output only" takes the track out of the main mix, so the host does not
+            // hear it twice when both are routed.
+            ownOutput[index] = parameterPointers.direct[index]->load() > 0.5f;
+        }
+    }
+
+    auto mainOutput = getBusBuffer(buffer, false, 0);
+    if (mainOutput.getNumChannels() > 0)
+    {
+        float* outLeft = mainOutput.getWritePointer(0);
+        float* outRight = mainOutput.getNumChannels() > 1 ? mainOutput.getWritePointer(1) : nullptr;
+        for (int i = 0; i < sampleCount; ++i)
+        {
+            float mixedLeft = 0.0f;
+            float mixedRight = 0.0f;
+            for (size_t channel = 0; channel < channelCount; ++channel)
+            {
+                if (ownOutput[channel])
+                    continue;
+                mixedLeft += trackBuffers[channel * 2][static_cast<size_t>(i)];
+                mixedRight += trackBuffers[channel * 2 + 1][static_cast<size_t>(i)];
+            }
+            outLeft[i] = ft::fastTanh(mixedLeft * master);
+            if (outRight != nullptr)
+                outRight[i] = ft::fastTanh(mixedRight * master);
+        }
+    }
+}
+
 void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -1351,25 +1450,23 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     if (!running || bpm <= 0.0)
     {
-        // Nothing is playing: let the scope settle to a flat line.
-        for (int channel = 0; channel < channelCount; ++channel)
+        stopVoices(generatedMidi);
+
+        // Nothing is playing, but an echo or reverb may still be ringing out. The effects keep
+        // running on silence until the tails have faded, which also lets the scope settle.
+        const auto stoppedFrames = buffer.getNumSamples();
+        if (stoppedFrames <= maxBlockFrames)
         {
-            const auto index = static_cast<size_t>(channel);
-            for (int i = 0; i < buffer.getNumSamples(); ++i)
-                scopeRing[index][static_cast<size_t>((scopeHead[index] + i) & (scopeSize - 1))] = 0.0f;
-            scopeHead[index] = (scopeHead[index] + buffer.getNumSamples()) & (scopeSize - 1);
-            scopePublished[index].store(scopeHead[index], std::memory_order_release);
-            for (auto& meter : gainReduction[index])
-                meter.store(0.0f, std::memory_order_relaxed);
+            for (auto& block : trackBuffers)
+                std::fill(block.begin(), block.begin() + stoppedFrames, 0.0f);
+            finishBlock(buffer, stoppedFrames, master);
         }
 
-        stopVoices(generatedMidi);
         midiMessages.swapWith(generatedMidi);
         return;
     }
 
     const auto sampleCount = buffer.getNumSamples();
-    const auto outputChannels = buffer.getNumChannels();
     if (sampleCount > maxBlockFrames)      // far larger than any host sends; stay silent rather than overrun
     {
         midiMessages.swapWith(generatedMidi);
@@ -1391,6 +1488,7 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     // A time-synced sample reads this every sample, so a tempo change reaches it at once.
     for (auto& engine : engines)
         engine.setTiming(framesPerLine);
+    fxFramesPerLine = framesPerLine;
 
     int sampleIndex = 0;
     while (sampleIndex < sampleCount)
@@ -1438,58 +1536,7 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         }
     }
 
-    for (int channel = 0; channel < channelCount; ++channel)
-        scopePublished[static_cast<size_t>(channel)].store(scopeHead[static_cast<size_t>(channel)], std::memory_order_release);
-
-    // Per-track EQ and multiband compressor, the oscilloscope feed, then the mix.
-    for (int channel = 0; channel < channelCount; ++channel)
-    {
-        const auto index = static_cast<size_t>(channel);
-        syncTrackFx(channel);
-
-        float* left = trackBuffers[index * 2].data();
-        float* right = trackBuffers[index * 2 + 1].data();
-
-        if (fxUnits[index].isActive())
-        {
-            fxUnits[index].process(left, right, sampleCount);
-            for (int band = 0; band < fx::kCompBands; ++band)
-                gainReduction[index][static_cast<size_t>(band)].store(fxUnits[index].gainReductionDb(band), std::memory_order_relaxed);
-        }
-        else
-        {
-            for (auto& meter : gainReduction[index])
-                meter.store(0.0f, std::memory_order_relaxed);
-        }
-
-        // The scope shows the track as it leaves its effects.
-        auto head = scopeHead[index];
-        for (int i = 0; i < sampleCount; ++i)
-        {
-            scopeRing[index][static_cast<size_t>(head)] = 0.5f * (left[i] + right[i]);
-            head = (head + 1) & (scopeSize - 1);
-        }
-        scopeHead[index] = head;
-    }
-
-    if (outputChannels > 0)
-    {
-        float* outLeft = buffer.getWritePointer(0);
-        float* outRight = outputChannels > 1 ? buffer.getWritePointer(1) : nullptr;
-        for (int i = 0; i < sampleCount; ++i)
-        {
-            float mixedLeft = 0.0f;
-            float mixedRight = 0.0f;
-            for (size_t channel = 0; channel < channelCount; ++channel)
-            {
-                mixedLeft += trackBuffers[channel * 2][static_cast<size_t>(i)];
-                mixedRight += trackBuffers[channel * 2 + 1][static_cast<size_t>(i)];
-            }
-            outLeft[i] = ft::fastTanh(mixedLeft * master);
-            if (outRight != nullptr)
-                outRight[i] = ft::fastTanh(mixedRight * master);
-        }
-    }
+    finishBlock(buffer, sampleCount, master);
 
     //  Publish what each track is playing for the waveform highlight.
     for (int channel = 0; channel < channelCount; ++channel)
@@ -1743,8 +1790,8 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
 
         settings.slicePointCount = juce::jlimit(2, maxSlices + 1, static_cast<int>(track.getProperty("sliceCount")));
 
-        const auto encoded = track.getProperty("slicePoints").toString();
-        auto points = juce::StringArray::fromTokens(encoded, ",", "");
+        const auto encodedPoints = track.getProperty("slicePoints").toString();
+        auto points = juce::StringArray::fromTokens(encodedPoints, ",", "");
         for (int i = 0; i < settings.slicePointCount && i < points.size(); ++i)
             settings.slicePoints[static_cast<size_t>(i)] = points[i].getFloatValue();
         settings.slicePoints[0] = 0.0f;

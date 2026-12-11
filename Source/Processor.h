@@ -227,7 +227,7 @@ private:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void initialiseEmptyPatterns();
-    void beginLine(int absoluteLine, int sampleOffset, int blockSize, juce::MidiBuffer& outputMidi, double framesPerLine);
+    void beginLine(int absoluteLine, int sampleOffset, int blockFrames, juce::MidiBuffer& outputMidi, double framesPerLine);
     void stopVoices(juce::MidiBuffer& outputMidi);
     bool isTrackAudible(int channel) const;
 
@@ -305,6 +305,7 @@ private:
         std::array<std::atomic<float>*, channelCount> volume {};
         std::array<std::atomic<float>*, channelCount> mute {};
         std::array<std::atomic<float>*, channelCount> solo {};
+        std::array<std::atomic<float>*, channelCount> direct {};
     };
     ParameterPointers parameterPointers;
     void cacheParameterPointers();
@@ -320,6 +321,9 @@ private:
     std::array<std::vector<float>, channelCount * 2> trackBuffers;      // each track's block, left then right
     std::array<std::array<std::atomic<float>, fx::kCompBands>, channelCount> gainReduction {};
     void syncTrackFx(int channel);
+    void finishBlock(juce::AudioBuffer<float>& buffer, int sampleCount, float master);
+    double fxFramesPerLine = 5512.5;
+    static BusesProperties makeBusesProperties();
 
     std::array<std::atomic<bool>, channelCount> engineResetRequested {};
     std::array<std::array<float, scopeSize>, channelCount> scopeRing {};

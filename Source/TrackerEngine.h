@@ -964,7 +964,7 @@ public:
         }
     }
 
-    void applyCommand(int command, int x, int y, const CommandExtras& ex, double framesPerLine,
+    void applyCommand(int command, int x, int y, const CommandExtras& ex, double lineFrames,
                       double glideTargetSemis, bool hasGlideTarget)
     {
         const int v = (x << 4) | y;
@@ -987,7 +987,7 @@ public:
                 arpY = y;
                 break;
             case kRoll:
-                rollEveryFrames = framesPerLine / static_cast<double>(std::max(1, x));
+                rollEveryFrames = lineFrames / static_cast<double>(std::max(1, x));
                 rollRowsLeft = std::max(1, y);
                 rollCounter = 0.0;
                 rollHits = 0;

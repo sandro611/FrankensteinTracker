@@ -3,6 +3,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "Processor.h"
 #include "Shared.h"
@@ -42,6 +43,7 @@ private:
 
     void timerCallback() override;
 
+    void showPage(int newPage);
     void commit(bool refresh = true);       // sanitise, hand to the processor, refresh the controls
     double sampleRate() const;
     void refreshControls();
@@ -72,6 +74,24 @@ private:
     std::array<std::array<juce::Label, paramsPerBand>, fx::kCompBands> compLabels;
     std::array<std::array<juce::Slider, paramsPerBand>, fx::kCompBands> compSliders;
     std::array<juce::TextButton, fx::kCompBands> bypassButtons;
+
+    //  Page 2: saturation, echo and reverb.
+    int page = 0;
+    juce::TextButton eqPageButton { "EQ + COMPRESSOR" };
+    juce::TextButton fxPageButton { "SATURATION, ECHO, REVERB" };
+    juce::TextButton ownOutputButton { "OWN OUTPUT" };
+    juce::TextButton resetEffectsButton { "RESET EFFECTS" };
+    juce::TextButton satOnButton { "SATURATION ON" };
+    juce::TextButton echoOnButton { "ECHO ON" };
+    juce::TextButton reverbOnButton { "REVERB ON" };
+    juce::TextButton echoSyncButton { "SYNC TO LINES" };
+    juce::TextButton echoPingPongButton { "PING-PONG" };
+    static constexpr int effectParams = 5;
+    std::array<juce::Slider, effectParams> satSliders, echoSliders, reverbSliders;
+    std::array<juce::Label, effectParams> satLabels, echoLabels, reverbLabels;
+    std::array<juce::Rectangle<int>, 3> effectHeaders;
+    juce::Rectangle<int> orderNoteArea;
+    std::vector<juce::Component*> pageOne, pageTwo;
 
     std::array<juce::Rectangle<int>, fx::kCompBands> bandHeaders;
     juce::Rectangle<int> eqTitleArea, compTitleArea;
