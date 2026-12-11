@@ -567,7 +567,7 @@ void FxPanel::resized()
     auto left = row.removeFromLeft(150);
     bandLabel.setBounds(left.removeFromBottom(24));
     const auto sliderWidth = (row.getWidth() - 24) / 3;
-    for (auto* pair : { std::make_pair(&freqLabel, &freqSlider), std::make_pair(&gainLabel, &gainSlider), std::make_pair(&qLabel, &qSlider) })
+    for (const auto& pair : { std::make_pair(&freqLabel, &freqSlider), std::make_pair(&gainLabel, &gainSlider), std::make_pair(&qLabel, &qSlider) })
     {
         auto cell = row.removeFromLeft(sliderWidth);
         row.removeFromLeft(12);
