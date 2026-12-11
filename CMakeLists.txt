@@ -35,6 +35,7 @@ juce_generate_juce_header(FrankensteinTracker2)
 target_sources(FrankensteinTracker2 PRIVATE
     Source/Processor.cpp
     Source/Editor.cpp
+    Source/FxPanel.cpp
 )
 
 target_compile_definitions(FrankensteinTracker2 PUBLIC

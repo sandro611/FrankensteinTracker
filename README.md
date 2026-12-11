@@ -131,6 +131,29 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 `Delete` or `Backspace` clears the selected cell (the note and its effect).
 `Ctrl+C` / `Ctrl+V` copy and paste (below). `1`-`9` write a quick effect.
 
+## Track FX: EQ and multiband compressor
+
+The **TRACK FX** button (top right) opens the effects of the selected track over the
+lower part of the window. **Every track has its own settings; nothing is shared**, so
+track 1 can have a bass cut while track 4 has a compressor. They are applied to a track
+after its sample and effects have played and before the tracks are mixed, and they are
+saved with the project. The track dropdown in the panel switches tracks.
+
+- **Graphic EQ**: eight points on a frequency / level graph, a low shelf, six bells and
+  a high shelf. Drag a point to move it (Shift: level only, Ctrl: frequency only), use
+  the wheel over it to change its width, double-click to flatten it. The curve is the
+  real response of the filters. The sliders under the graph set the selected point
+  exactly. **EQ ON** switches the whole EQ; a flat EQ costs no processing.
+- **Multiband compressor**: four bands split by three crossovers (set the crossover
+  frequencies with the sliders above the bands). The bands add back to the original
+  exactly when nothing is compressed. Each band has threshold, ratio, attack, release
+  and makeup gain, a bypass, and a bar showing how much it is turning the level down.
+  Left and right are linked, so the stereo image does not move. **COMPRESSOR ON**
+  switches it; it is off by default.
+- **RESET EQ** and **RESET COMPRESSOR** put the selected track's settings back to default.
+
+This module (`Source/TrackFx.h`) is separate from the sample engine and has its own tests.
+
 ## Oscilloscope
 
 The small scope in the command panel shows the output of the selected track and follows
@@ -179,6 +202,7 @@ tests:
 
 ```
 g++ -std=c++17 -O2 -I Source Tests/engine_test.cpp -o engine_test && ./engine_test
+g++ -std=c++17 -O2 -I Source Tests/fx_test.cpp -o fx_test && ./fx_test
 ```
 
 ## Building on Windows

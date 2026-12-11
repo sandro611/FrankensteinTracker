@@ -4,6 +4,7 @@
 
 #include "Processor.h"
 #include "Shared.h"
+#include "FxPanel.h"
 #include <functional>
 
 class TrackerGrid final : public juce::Component, private juce::Timer
@@ -206,6 +207,7 @@ public:
 
 private:
     void toggleMinimised();
+    void showFxPanel(bool show);
     int trackForDropPoint(juce::Point<int> point) const;
     void configureExtraControls(int command, bool resetValues);
     void updateExtraLabels();
@@ -215,6 +217,8 @@ private:
     juce::Viewport trackerViewport;
     SampleWaveformView waveform;
     OscilloscopeView scope;
+    FxPanel fxPanel;
+    juce::TextButton fxButton { "TRACK FX" };
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<juce::FileChooser> libraryChooser;
     std::unique_ptr<juce::FileChooser> patternChooser;

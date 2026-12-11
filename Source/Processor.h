@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 #include "TrackerEngine.h"
+#include "TrackFx.h"
 
 //  FrankensteinTracker2
 //
@@ -239,6 +240,31 @@ public:
     static constexpr int scopeSize = 4096;
     void copyScope(int channel, float* destination, int count) const;
 
+    //  The EQ and multiband compressor of one track. Every track has its own, nothing is
+    //  shared. They are applied after the sample engine and before the mix.
+    fx::TrackFxSettings getTrackFx(int channel) const
+    {
+        const juce::SpinLock::ScopedLockType lock(fxLock);
+        return fxShared[static_cast<size_t>(juce::jlimit(0, channelCount - 1, channel))];
+    }
+
+    void setTrackFx(int channel, const fx::TrackFxSettings& settings)
+    {
+        auto clean = settings;
+        clean.sanitize();
+        const auto index = static_cast<size_t>(juce::jlimit(0, channelCount - 1, channel));
+        const juce::SpinLock::ScopedLockType lock(fxLock);
+        fxShared[index] = clean;
+        ++fxVersion[index];
+    }
+
+    //  How far the compressor band turned the level down in the last block, in dB.
+    float getGainReduction(int channel, int band) const
+    {
+        return gainReduction[static_cast<size_t>(juce::jlimit(0, channelCount - 1, channel))]
+                            [static_cast<size_t>(juce::jlimit(0, fx::kCompBands - 1, band))].load(std::memory_order_relaxed);
+    }
+
     //  Frames in one line at the project tempo (the host's, or the plugin's own), as of the
     //  last block. 0 before the first block has run.
     double getFramesPerLine() const
@@ -282,6 +308,18 @@ private:
     };
     ParameterPointers parameterPointers;
     void cacheParameterPointers();
+
+    //  Per-track EQ and compressor. The settings are edited on the message thread and copied
+    //  across to the audio thread (without blocking it) whenever their version changes.
+    static constexpr int maxBlockFrames = 65536;
+    mutable juce::SpinLock fxLock;
+    std::array<fx::TrackFxSettings, channelCount> fxShared;
+    std::array<std::uint32_t, channelCount> fxVersion {};
+    std::array<std::uint32_t, channelCount> fxLocalVersion {};          // audio thread only
+    std::array<fx::TrackFx, channelCount> fxUnits;                      // audio thread only
+    std::array<std::vector<float>, channelCount * 2> trackBuffers;      // each track's block, left then right
+    std::array<std::array<std::atomic<float>, fx::kCompBands>, channelCount> gainReduction {};
+    void syncTrackFx(int channel);
 
     std::array<std::atomic<bool>, channelCount> engineResetRequested {};
     std::array<std::array<float, scopeSize>, channelCount> scopeRing {};

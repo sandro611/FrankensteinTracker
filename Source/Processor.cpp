@@ -108,6 +108,27 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
     return { layout.begin(), layout.end() };
 }
 
+//  Picks up changed EQ / compressor settings on the audio thread. If the editor happens to be
+//  writing them at that instant it simply tries again on the next block.
+void FrankensteinAudioProcessor::syncTrackFx(int channel)
+{
+    const auto index = static_cast<size_t>(channel);
+    if (!fxLock.tryEnter())
+        return;
+
+    const auto changed = fxVersion[index] != fxLocalVersion[index];
+    fx::TrackFxSettings copy;
+    if (changed)
+    {
+        copy = fxShared[index];
+        fxLocalVersion[index] = fxVersion[index];
+    }
+    fxLock.exit();
+
+    if (changed)
+        fxUnits[index].configure(copy);
+}
+
 void FrankensteinAudioProcessor::cacheParameterPointers()
 {
     auto& cache = parameterPointers;
@@ -207,6 +228,17 @@ void FrankensteinAudioProcessor::prepareToPlay(double sampleRate, int)
         engine.prepare(&stretchTables);
         engine.reset();
     }
+
+    // Each track gets its EQ and compressor set up for this sample rate, and a block buffer.
+    // The buffers are sized here, never on the audio thread.
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto index = static_cast<size_t>(channel);
+        fxUnits[index].prepare(preparedSampleRate);
+        trackBuffers[index * 2].assign(static_cast<size_t>(maxBlockFrames), 0.0f);
+        trackBuffers[index * 2 + 1].assign(static_cast<size_t>(maxBlockFrames), 0.0f);
+    }
+    fxLocalVersion.fill(0xFFFFFFFFu);      // forces the first block to pull the current settings
 
     lineClock = 0.0;
     tickIndex = 0;
@@ -1327,6 +1359,8 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
                 scopeRing[index][static_cast<size_t>((scopeHead[index] + i) & (scopeSize - 1))] = 0.0f;
             scopeHead[index] = (scopeHead[index] + buffer.getNumSamples()) & (scopeSize - 1);
             scopePublished[index].store(scopeHead[index], std::memory_order_release);
+            for (auto& meter : gainReduction[index])
+                meter.store(0.0f, std::memory_order_relaxed);
         }
 
         stopVoices(generatedMidi);
@@ -1336,6 +1370,11 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     const auto sampleCount = buffer.getNumSamples();
     const auto outputChannels = buffer.getNumChannels();
+    if (sampleCount > maxBlockFrames)      // far larger than any host sends; stay silent rather than overrun
+    {
+        midiMessages.swapWith(generatedMidi);
+        return;
+    }
     const auto secondsPerQuarter = 60.0 / bpm;
 
     const auto samplesPerQuarter = juce::jmax(1.0, preparedSampleRate * secondsPerQuarter);
@@ -1376,28 +1415,19 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
                     engine.tick(tickIndex);
             }
 
-            float mixedLeft = 0.0f;
-            float mixedRight = 0.0f;
+            // Each track's block is collected first; its EQ and compressor run on the whole
+            // block afterwards, and then the tracks are mixed.
             for (int channel = 0; channel < channelCount; ++channel)
             {
                 const auto index = static_cast<size_t>(channel);
                 float trackLeft = 0.0f;
                 float trackRight = 0.0f;
                 engines[index].render(trackGains[index], trackLeft, trackRight);
-                mixedLeft += trackLeft;
-                mixedRight += trackRight;
-                scopeRing[index][static_cast<size_t>(scopeHead[index])] = 0.5f * (trackLeft + trackRight);
-                scopeHead[index] = (scopeHead[index] + 1) & (scopeSize - 1);
+                trackBuffers[index * 2][static_cast<size_t>(sampleIndex)] = trackLeft;
+                trackBuffers[index * 2 + 1][static_cast<size_t>(sampleIndex)] = trackRight;
             }
 
             lineClock += 1.0;
-
-            const auto outputLeft = ft::fastTanh(mixedLeft * master);
-            const auto outputRight = ft::fastTanh(mixedRight * master);
-            if (outputChannels > 0)
-                buffer.setSample(0, sampleIndex, outputLeft);
-            if (outputChannels > 1)
-                buffer.setSample(1, sampleIndex, outputRight);
         }
 
         if (nextBoundary < sampleCount)
@@ -1410,6 +1440,56 @@ void FrankensteinAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
 
     for (int channel = 0; channel < channelCount; ++channel)
         scopePublished[static_cast<size_t>(channel)].store(scopeHead[static_cast<size_t>(channel)], std::memory_order_release);
+
+    // Per-track EQ and multiband compressor, the oscilloscope feed, then the mix.
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        const auto index = static_cast<size_t>(channel);
+        syncTrackFx(channel);
+
+        float* left = trackBuffers[index * 2].data();
+        float* right = trackBuffers[index * 2 + 1].data();
+
+        if (fxUnits[index].isActive())
+        {
+            fxUnits[index].process(left, right, sampleCount);
+            for (int band = 0; band < fx::kCompBands; ++band)
+                gainReduction[index][static_cast<size_t>(band)].store(fxUnits[index].gainReductionDb(band), std::memory_order_relaxed);
+        }
+        else
+        {
+            for (auto& meter : gainReduction[index])
+                meter.store(0.0f, std::memory_order_relaxed);
+        }
+
+        // The scope shows the track as it leaves its effects.
+        auto head = scopeHead[index];
+        for (int i = 0; i < sampleCount; ++i)
+        {
+            scopeRing[index][static_cast<size_t>(head)] = 0.5f * (left[i] + right[i]);
+            head = (head + 1) & (scopeSize - 1);
+        }
+        scopeHead[index] = head;
+    }
+
+    if (outputChannels > 0)
+    {
+        float* outLeft = buffer.getWritePointer(0);
+        float* outRight = outputChannels > 1 ? buffer.getWritePointer(1) : nullptr;
+        for (int i = 0; i < sampleCount; ++i)
+        {
+            float mixedLeft = 0.0f;
+            float mixedRight = 0.0f;
+            for (size_t channel = 0; channel < channelCount; ++channel)
+            {
+                mixedLeft += trackBuffers[channel * 2][static_cast<size_t>(i)];
+                mixedRight += trackBuffers[channel * 2 + 1][static_cast<size_t>(i)];
+            }
+            outLeft[i] = ft::fastTanh(mixedLeft * master);
+            if (outRight != nullptr)
+                outRight[i] = ft::fastTanh(mixedRight * master);
+        }
+    }
 
     //  Publish what each track is playing for the waveform highlight.
     for (int channel = 0; channel < channelCount; ++channel)
@@ -1441,6 +1521,15 @@ void FrankensteinAudioProcessor::getStateInformation(juce::MemoryBlock& destinat
     for (auto old = state.getChildWithName("TrackerData"); old.isValid();
          old = state.getChildWithName("TrackerData"))
         state.removeChild(old, nullptr);
+
+    // The same stale-child problem as above applies to the effects.
+    for (auto old = state.getChildWithName("TrackFx"); old.isValid(); old = state.getChildWithName("TrackFx"))
+        state.removeChild(old, nullptr);
+
+    juce::ValueTree effects("TrackFx");
+    for (int channel = 0; channel < channelCount; ++channel)
+        effects.setProperty("t" + juce::String(channel), juce::String(fx::toString(getTrackFx(channel))), nullptr);
+    state.addChild(effects, -1, nullptr);
 
     juce::ValueTree tracker("TrackerData");
 
@@ -1535,6 +1624,9 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
     auto tracker = state.getChildWithName("TrackerData");
     if (!tracker.isValid() && parameterState.isValid())
         tracker = parameterState.getChildWithName("TrackerData");
+    auto effects = state.getChildWithName("TrackFx");
+    if (!effects.isValid() && parameterState.isValid())
+        effects = parameterState.getChildWithName("TrackFx");
 
     if (parameterState.isValid())
     {
@@ -1544,7 +1636,20 @@ void FrankensteinAudioProcessor::setStateInformation(const void* data, int sizeI
         for (auto old = parametersOnly.getChildWithName("TrackerData"); old.isValid();
              old = parametersOnly.getChildWithName("TrackerData"))
             parametersOnly.removeChild(old, nullptr);
+        for (auto old = parametersOnly.getChildWithName("TrackFx"); old.isValid();
+             old = parametersOnly.getChildWithName("TrackFx"))
+            parametersOnly.removeChild(old, nullptr);
         parameters.replaceState(parametersOnly);
+    }
+
+    // Each track's EQ and compressor. A project saved before they existed has none, which
+    // means every track starts flat and off.
+    for (int channel = 0; channel < channelCount; ++channel)
+    {
+        fx::TrackFxSettings loaded;
+        if (effects.isValid())
+            fx::fromString(effects.getProperty("t" + juce::String(channel)).toString().toStdString(), loaded);
+        setTrackFx(channel, loaded);
     }
 
     if (!tracker.isValid())

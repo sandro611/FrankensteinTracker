@@ -924,7 +924,7 @@ void SampleWaveformView::timerCallback()
 
 //==============================================================================
 FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinAudioProcessor& processorToUse)
-    : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse), waveform(processorToUse), scope(processorToUse)
+    : AudioProcessorEditor(&processorToUse), processor(processorToUse), grid(processorToUse), waveform(processorToUse), scope(processorToUse), fxPanel(processorToUse)
 {
     // Every control is built from the original palette, then the saved theme is
     // applied at the end. That way a theme is always worked out from the base
@@ -960,6 +960,24 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         applyAlwaysOnTop();
     };
     addAndMakeVisible(pinButton);
+
+    // The EQ and multiband compressor of the selected track open in a panel over the lower part of the window.
+    fxButton.setClickingTogglesState(true);
+    fxButton.setTooltip("Open the EQ and multiband compressor of the selected track. Every track has its own");
+    fxButton.setColour(juce::TextButton::buttonColourId, panelRaised);
+    fxButton.setColour(juce::TextButton::buttonOnColourId, accent.darker(0.45f));
+    fxButton.setColour(juce::TextButton::textColourOffId, textColour);
+    fxButton.setColour(juce::TextButton::textColourOnId, textColour);
+    fxButton.onClick = [this] { showFxPanel(fxButton.getToggleState()); };
+    addAndMakeVisible(fxButton);
+
+    fxPanel.onClose = [this] { showFxPanel(false); };
+    fxPanel.onTrackChanged = [this](int track)
+    {
+        if (selectedTrackBox.getSelectedId() - 1 != track)
+            selectedTrackBox.setSelectedId(track + 1, juce::sendNotification);
+    };
+    addChildComponent(fxPanel);
 
     for (size_t i = 0; i < colourThemes.size(); ++i)
         themeBox.addItem(colourThemes[i].name, static_cast<int>(i) + 1);
@@ -1548,6 +1566,8 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
         grid.setSelectedTrack(track);
         waveform.setTrack(track);
         scope.setTrack(track);
+        if (fxPanel.isVisible() && fxPanel.getTrack() != track)
+            fxPanel.setTrack(track);
 
         // The slice box follows the newly selected track. Wrapped in the flag so
         // this is not mistaken for the user choosing a slice count - that path
@@ -1692,6 +1712,18 @@ void FrankensteinAudioProcessorEditor::parentHierarchyChanged()
 }
 
 //  Shrinks the window to the transport strip and back.
+void FrankensteinAudioProcessorEditor::showFxPanel(bool show)
+{
+    fxButton.setToggleState(show, juce::dontSendNotification);
+    if (show)
+    {
+        fxPanel.setTrack(selectedTrackBox.getSelectedId() - 1);
+        fxPanel.setBounds(14, 140, getWidth() - 28, juce::jmax(300, getHeight() - 150));
+        fxPanel.toFront(false);
+    }
+    fxPanel.setVisible(show);
+}
+
 void FrankensteinAudioProcessorEditor::toggleMinimised()
 {
     constexpr int minimisedHeight = 116;
@@ -1913,6 +1945,7 @@ void FrankensteinAudioProcessorEditor::refreshEverythingFromProcessor()
     sliceBox.setSelectedId(processor.getSliceCount(track), juce::dontSendNotification);
     waveform.setTrack(track);
     scope.setTrack(track);
+    fxPanel.reload();
     refreshSampleControls();
 
     // The pattern and length come from the parameter tree, which the host has
@@ -2512,6 +2545,8 @@ void FrankensteinAudioProcessorEditor::resized()
     const auto left = 22;
 
     themeBox.setBounds(getWidth() - 232, 10, 100, 24);
+    fxButton.setBounds(getWidth() - 318, 10, 80, 24);
+    fxPanel.setBounds(14, 140, getWidth() - 28, juce::jmax(300, getHeight() - 150));
 
     // The scope sits in the command panel, to the right of the selected-cell label and
     // above the extra controls (which start at y 340).
