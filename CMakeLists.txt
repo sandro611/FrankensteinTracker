@@ -16,6 +16,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(JUCE)
 
+#  MSVC compiles one file at a time unless told otherwise. /MP uses every core, which
+#  shortens the build (and on a CI runner, the minutes it is billed for).
+if(MSVC)
+    add_compile_options(/MP)
+endif()
+
 juce_add_plugin(FrankensteinTracker2
     COMPANY_NAME              "Open Audio"
     IS_SYNTH                  TRUE
