@@ -48,13 +48,14 @@ constexpr double linesPerQuarter = 4.0;
 }
 
 //  The main stereo output carries the mix. Each track also has an output of its own
-//  ("Track 1" to "Track 8") that the host can route to a mixer channel. They start switched
-//  off; the host turns on the ones it uses.
+//  ("Track 1" to "Track 8") that the host can route to a mixer channel. They are declared
+//  as switched on from the start: in VST3 extra buses are off unless the plugin asks for
+//  them to be on, and some hosts then never offer them.
 juce::AudioProcessor::BusesProperties FrankensteinAudioProcessor::makeBusesProperties()
 {
     auto buses = BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true);
     for (int channel = 0; channel < channelCount; ++channel)
-        buses = buses.withOutput("Track " + juce::String(channel + 1), juce::AudioChannelSet::stereo(), false);
+        buses = buses.withOutput("Track " + juce::String(channel + 1), juce::AudioChannelSet::stereo(), true);
     return buses;
 }
 
@@ -123,6 +124,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout FrankensteinAudioProcessor::
 
 //  Picks up changed EQ / compressor settings on the audio thread. If the editor happens to be
 //  writing them at that instant it simply tries again on the next block.
+bool FrankensteinAudioProcessor::isTrackOutputActive(int channel) const
+{
+    const auto* bus = getBus(false, 1 + juce::jlimit(0, channelCount - 1, channel));
+    return bus != nullptr && bus->isEnabled() && bus->getNumberOfChannels() > 0;
+}
+
 void FrankensteinAudioProcessor::syncTrackFx(int channel)
 {
     const auto index = static_cast<size_t>(channel);
@@ -1363,6 +1370,27 @@ void FrankensteinAudioProcessor::finishBlock(juce::AudioBuffer<float>& buffer, i
             trackOutput.copyFrom(0, 0, left, sampleCount);
             if (trackOutput.getNumChannels() > 1)
                 trackOutput.copyFrom(1, 0, right, sampleCount);
+
+            // A test tone from the editor goes to this output only (never the main mix), so the
+            // routing in the DAW can be checked without playing the pattern.
+            if (outputTestRequested[index].exchange(false))
+                testToneLeft[index] = juce::roundToInt(preparedSampleRate * 1.0);
+
+            if (testToneLeft[index] > 0)
+            {
+                const auto length = juce::jmin(sampleCount, testToneLeft[index]);
+                const auto step = 6.283185307179586 * 440.0 / preparedSampleRate;
+                for (int i = 0; i < length; ++i)
+                {
+                    const auto tone = static_cast<float>(0.25 * std::sin(testTonePhase[index]));
+                    testTonePhase[index] += step;
+                    for (int c = 0; c < trackOutput.getNumChannels(); ++c)
+                        trackOutput.addSample(c, i, tone);
+                }
+                testToneLeft[index] -= length;
+                if (testToneLeft[index] <= 0)
+                    testTonePhase[index] = 0.0;
+            }
 
             // "Own output only" takes the track out of the main mix, so the host does not
             // hear it twice when both are routed.

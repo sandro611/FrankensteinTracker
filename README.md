@@ -167,11 +167,29 @@ compressor, echo, reverb. Each has its own switch and mix, per track like the re
   design: clear and smooth, not a replica of a hardware plate or hall.
 - **Tails**: echo and reverb keep ringing out when you press stop.
 
-**OWN OUTPUT** (top of the panel): every track also has an audio output of its own, "Track 1"
-to "Track 8", that your DAW can route to a mixer channel. They are off until the DAW
-switches them on. A track's output carries its audio after volume, mute, solo and all its
-effects, but before the master level. With OWN OUTPUT on, the track is taken out of the
-main mix so it is not heard twice.
+**Track outputs.** Besides the main output, the plugin has eight more stereo outputs, "Track 1"
+to "Track 8", one per track. Each carries its track after volume, mute, solo and all its
+effects, but before the master level. The main mix still carries everything. **OWN OUTPUT**
+(top of the FX panel) takes the selected track out of the main mix so it is not heard twice
+when you route its output into a mixer channel. The status line at the right of the panel
+says whether your DAW has switched that output on, and **TEST TONE** plays a one-second tone
+on it (and only on it) so you can check the routing without playing the pattern.
+
+In your DAW you route the outputs to channels:
+
+- **Ableton Live**: on a new audio track, set *Audio From* to the track holding the plugin,
+  then the second dropdown to the plugin's output ("Track 1" ...).
+- **Bitwig**: on a new audio track, choose the track holding the plugin as the input
+  source and pick the plugin's output from its submenu.
+- **Reaper**: the extra outputs are extra channels (3/4, 5/6 ...) of the plugin's track.
+  Give that track 18 channels, then send those channel pairs to other tracks.
+- **FL Studio**: in the plugin wrapper's *Processing / Connections* tab, enable the outputs
+  and map each to a mixer channel.
+- **Cubase, Studio One, Reason, Logic (as a multi-output instrument)**: use the host's
+  outputs / routing dialog for the instrument.
+
+DAWs vary: some need the output switched on by hand, and an older Ardour only sees the
+first two outputs of a VST3 plugin.
 
 This module (`Source/TrackFx.h`) is separate from the sample engine and has its own tests.
 

@@ -418,6 +418,16 @@ FxPanel::FxPanel(FrankensteinAudioProcessor& processorToUse) : processor(process
         }
     };
 
+    styleFxButton(testToneButton, false);
+    testToneButton.setTooltip("Plays a one-second tone on this track's own output only, to check the routing in your DAW");
+    testToneButton.onClick = [this] { processor.requestOutputTest(track); };
+    addAndMakeVisible(testToneButton);
+
+    outputStatusLabel.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+    outputStatusLabel.setJustificationType(juce::Justification::centredRight);
+    outputStatusLabel.setTooltip("Whether your DAW has switched on this track's own output. Route it to a mixer channel in the DAW");
+    addAndMakeVisible(outputStatusLabel);
+
     styleFxButton(resetEffectsButton, false);
     addAndMakeVisible(resetEffectsButton);
     resetEffectsButton.onClick = [this] { current.resetEffects(); commit(); };
@@ -540,6 +550,7 @@ void FxPanel::setTrack(int newTrack)
     current = processor.getTrackFx(track);
     shownReduction.fill(0.0f);
     refreshControls();
+    refreshOutputStatus(true);
 }
 
 void FxPanel::commit(bool refresh)
@@ -664,8 +675,23 @@ void FxPanel::refreshLabels()
     repaint(bandHeaders[0].getUnion(bandHeaders[3]));
 }
 
+void FxPanel::refreshOutputStatus(bool force)
+{
+    const auto active = processor.isTrackOutputActive(track);
+    if (!force && active == outputWasActive)
+        return;
+    outputWasActive = active;
+
+    outputStatusLabel.setColour(juce::Label::textColourId, active ? textColour : commandColour);
+    outputStatusLabel.setText(active ? "TRACK " + juce::String(track + 1) + " OUTPUT: ON IN THE DAW"
+                                     : "TRACK " + juce::String(track + 1) + " OUTPUT: OFF - switch it on in the DAW",
+                              juce::dontSendNotification);
+}
+
 void FxPanel::timerCallback()
 {
+    refreshOutputStatus(false);
+
     for (int band = 0; band < fx::kCompBands; ++band)
     {
         const auto reduction = current.compOn && !current.comp[static_cast<size_t>(band)].bypass
@@ -768,6 +794,11 @@ void FxPanel::resized()
     switches.removeFromLeft(8);
     resetCompButton.setBounds(switches.removeFromLeft(150));
     resetEffectsButton.setBounds(eqOnButton.getX(), eqOnButton.getY(), 130, eqOnButton.getHeight());
+
+    // The track's own output: its status, and a test tone, on the right of the second row.
+    testToneButton.setBounds(switches.removeFromRight(104));
+    switches.removeFromRight(10);
+    outputStatusLabel.setBounds(switches.removeFromRight(300));
 
     bounds.removeFromTop(10);
     eqTitleArea = bounds.removeFromTop(16);

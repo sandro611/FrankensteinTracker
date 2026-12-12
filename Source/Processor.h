@@ -265,6 +265,16 @@ public:
                             [static_cast<size_t>(juce::jlimit(0, fx::kCompBands - 1, band))].load(std::memory_order_relaxed);
     }
 
+    //  Has the host switched on this track's own audio output?
+    bool isTrackOutputActive(int channel) const;
+
+    //  Plays a one-second 440 Hz tone on this track's own output (not the main mix), to check the routing.
+    void requestOutputTest(int channel)
+    {
+        if (channel >= 0 && channel < channelCount)
+            outputTestRequested[static_cast<size_t>(channel)].store(true);
+    }
+
     //  Frames in one line at the project tempo (the host's, or the plugin's own), as of the
     //  last block. 0 before the first block has run.
     double getFramesPerLine() const
@@ -321,6 +331,9 @@ private:
     std::array<std::vector<float>, channelCount * 2> trackBuffers;      // each track's block, left then right
     std::array<std::array<std::atomic<float>, fx::kCompBands>, channelCount> gainReduction {};
     void syncTrackFx(int channel);
+    std::array<std::atomic<bool>, channelCount> outputTestRequested {};
+    std::array<int, channelCount> testToneLeft {};
+    std::array<double, channelCount> testTonePhase {};
     void finishBlock(juce::AudioBuffer<float>& buffer, int sampleCount, float master);
     double fxFramesPerLine = 5512.5;
     static BusesProperties makeBusesProperties();
