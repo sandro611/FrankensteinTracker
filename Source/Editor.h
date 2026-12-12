@@ -37,8 +37,21 @@ public:
 
     std::function<void(int)> onTrackSelected;
     std::function<void(int, int)> onCellSelected;
+    std::function<void(const juce::String&)> onStatus;
+
+    //  Effect keys 1-9: held key + wheel edits a parameter of the effect under the mouse.
+    bool effectKeyRepeat(int command);
+    void resetEffectEdit();
 
 private:
+    void editEffectParameter(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel, int command);
+    void nextEffectParameter();
+    void announceEffectParameter(int command, const juce::String& valueText);
+    bool effectKeyActive = false;
+    int effectKeyCommand = -1;
+    int effectParamCommand = -1;
+    int effectParamIndex = 0;
+
     void parentHierarchyChanged() override;
     void selectTrack(int track);
     void timerCallback() override;
@@ -207,6 +220,9 @@ public:
 
 private:
     void toggleMinimised();
+    void showFooterMessage(const juce::String& text);
+    int footerToken = 0;
+    juce::String defaultFooter;
     void showFxPanel(bool show);
     int trackForDropPoint(juce::Point<int> point) const;
     void configureExtraControls(int command, bool resetValues);

@@ -126,6 +126,32 @@ turns into a smooth, evolving texture rather than a slowed-down copy.
 - Stretched notes smear their attack by half a window; that is part of the
   sound.
 
+## Effect keys and the wheel
+
+Keys **1-9** write an effect to the highlighted line: `1` glide, `2` vibrato, `3` arpeggio,
+`4` roll, `5` delay, `6` cut, `7` stretch, `8` retrigger, `9` reverse.
+
+**Hold a key and turn the wheel over a cell** to set that effect on the cell under the mouse
+and change its first parameter. Click the **wheel button** (while still holding the key) to
+step to the next parameter, then turn the wheel again. After the last parameter it comes back
+to the first. The footer shows which parameter you are on and its value. Release the key and
+the next time it starts from the first parameter again.
+
+| Key | Parameters, in order |
+|---|---|
+| `1` glide | speed |
+| `2` vibrato | speed, depth |
+| `3` arpeggio | first note, second note (semitones up) |
+| `4` roll | repeats per line, lines, volume step, pitch step, gate |
+| `5` delay | ticks |
+| `6` cut | ticks |
+| `7` stretch | amount, window, start position, blur, mono |
+| `8` retrigger | every n ticks, fade per hit |
+| `9` reverse | off / on |
+
+Holding a key no longer repeats the effect onto the highlighted line (only the first press
+writes it), so the wheel's edits are not overwritten.
+
 ## Editing keys
 
 `Delete` or `Backspace` clears the selected cell (the note and its effect).

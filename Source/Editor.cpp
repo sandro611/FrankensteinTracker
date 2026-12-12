@@ -51,6 +51,117 @@ juce::String parameterId(const juce::String& prefix, int index)
     return prefix + juce::String(index + 1);
 }
 
+//  ---- Effect keys ---------------------------------------------------------------------------
+//
+//  Keys 1 to 9 write an effect to the highlighted line. Holding one and turning the wheel
+//  over a cell edits that effect's parameters on that cell, one at a time; the wheel button
+//  moves on to the next parameter.
+
+int effectCommandForKey(int ch)
+{
+    switch (ch)
+    {
+        case '1': return FrankensteinAudioProcessor::CmdPitchSlide;
+        case '2': return FrankensteinAudioProcessor::CmdVibrato;
+        case '3': return FrankensteinAudioProcessor::CmdArpeggio;
+        case '4': return FrankensteinAudioProcessor::CmdRoll;
+        case '5': return FrankensteinAudioProcessor::CmdDelay;
+        case '6': return FrankensteinAudioProcessor::CmdCut;
+        case '7': return FrankensteinAudioProcessor::CmdStretch;
+        case '8': return FrankensteinAudioProcessor::CmdRetrigger;
+        case '9': return FrankensteinAudioProcessor::CmdReverse;
+        default:  return -1;
+    }
+}
+
+//  Which of the effect keys is down right now (0 if none).
+int heldEffectKey()
+{
+    for (int ch = '1'; ch <= '9'; ++ch)
+        if (juce::KeyPress::isKeyCurrentlyDown(ch))
+            return ch;
+    return 0;
+}
+
+enum class EffectField { X, Y, XY, Extra1, Extra2, Extra3, Extra4 };
+
+struct EffectParam
+{
+    const char* name;
+    EffectField field;
+    int minimum, maximum, step;
+};
+
+//  The parameters of each effect, in the order the wheel button steps through them.
+const std::vector<EffectParam>& effectParameters(int command)
+{
+    using F = EffectField;
+    static const std::vector<EffectParam> none;
+    static const std::vector<EffectParam> glide { { "SPEED", F::X, 0, 15, 1 } };
+    static const std::vector<EffectParam> vibrato { { "SPEED", F::X, 0, 15, 1 }, { "DEPTH", F::Y, 0, 15, 1 } };
+    static const std::vector<EffectParam> arpeggio { { "FIRST NOTE (SEMITONES UP)", F::X, 0, 15, 1 }, { "SECOND NOTE (SEMITONES UP)", F::Y, 0, 15, 1 } };
+    static const std::vector<EffectParam> roll { { "REPEATS PER LINE", F::X, 1, 15, 1 }, { "LINES", F::Y, 1, 15, 1 },
+                                                 { "VOLUME STEP %", F::Extra1, -100, 100, 5 }, { "PITCH STEP", F::Extra2, -12, 12, 1 },
+                                                 { "GATE %", F::Extra3, 0, 100, 5 } };
+    static const std::vector<EffectParam> ticks { { "TICKS INTO THE LINE", F::X, 0, 5, 1 } };
+    static const std::vector<EffectParam> stretch { { "AMOUNT", F::XY, 0, 255, 2 }, { "WINDOW (0 = DEFAULT)", F::Extra1, 0, 5, 1 },
+                                                    { "START POSITION %", F::Extra2, 0, 100, 5 }, { "BLUR %", F::Extra3, 0, 100, 5 },
+                                                    { "MONO %", F::Extra4, 0, 100, 5 } };
+    static const std::vector<EffectParam> retrigger { { "EVERY N TICKS", F::X, 0, 15, 1 }, { "FADE PER HIT", F::Y, 0, 15, 1 } };
+    static const std::vector<EffectParam> reverse { { "BACKWARDS (0 OFF, 1 ON)", F::Y, 0, 1, 1 } };
+
+    switch (command)
+    {
+        case FrankensteinAudioProcessor::CmdPitchSlide: return glide;
+        case FrankensteinAudioProcessor::CmdVibrato:    return vibrato;
+        case FrankensteinAudioProcessor::CmdArpeggio:   return arpeggio;
+        case FrankensteinAudioProcessor::CmdRoll:       return roll;
+        case FrankensteinAudioProcessor::CmdDelay:
+        case FrankensteinAudioProcessor::CmdCut:        return ticks;
+        case FrankensteinAudioProcessor::CmdStretch:    return stretch;
+        case FrankensteinAudioProcessor::CmdRetrigger:  return retrigger;
+        case FrankensteinAudioProcessor::CmdReverse:    return reverse;
+        default:                                        return none;
+    }
+}
+
+int readField(const FrankensteinAudioProcessor::CommandCell& c, EffectField field)
+{
+    switch (field)
+    {
+        case EffectField::X:      return c.valueX;
+        case EffectField::Y:      return c.valueY;
+        case EffectField::XY:     return (juce::jlimit(0, 15, c.valueX) << 4) | juce::jlimit(0, 15, c.valueY);
+        case EffectField::Extra1: return c.extra1;
+        case EffectField::Extra2: return c.extra2;
+        case EffectField::Extra3: return c.extra3;
+        default:                  return c.extra4;
+    }
+}
+
+void writeField(FrankensteinAudioProcessor::CommandCell& c, EffectField field, int value)
+{
+    switch (field)
+    {
+        case EffectField::X:      c.valueX = value; break;
+        case EffectField::Y:      c.valueY = value; break;
+        case EffectField::XY:     c.valueX = (value >> 4) & 15; c.valueY = value & 15; break;
+        case EffectField::Extra1: c.extra1 = value; break;
+        case EffectField::Extra2: c.extra2 = value; break;
+        case EffectField::Extra3: c.extra3 = value; break;
+        default:                  c.extra4 = value; break;
+    }
+}
+
+juce::String describeEffectValue(int command, const EffectParam& param, int value)
+{
+    if (command == FrankensteinAudioProcessor::CmdStretch && param.field == EffectField::XY)
+        return value == 0 ? juce::String("OFF")
+             : value >= 255 ? juce::String("FREEZE")
+                            : juce::String(value) + "  (" + juce::String(std::pow(2.0, value / 20.0), value < 40 ? 2 : 1) + "x)";
+    return juce::String(value);
+}
+
 //  A command cell as it is written in the grid: the letter then two hex values.
 juce::String commandText(const FrankensteinAudioProcessor::CommandCell& cell)
 {
@@ -155,6 +266,110 @@ void TrackerGrid::toggleCommandOnSelectedLine()
     }
 
     processor.setCell(processor.getCurrentPattern(), selectedTrack, selectedLine, cell);
+    repaint();
+    if (onCellSelected)
+        onCellSelected(selectedLine, selectedTrack);
+}
+
+//  A key that is held down repeats. The first press writes the effect; the repeats must not,
+//  or they would overwrite what the wheel is editing.
+bool TrackerGrid::effectKeyRepeat(int command)
+{
+    if (effectKeyActive && effectKeyCommand == command)
+        return true;
+
+    effectKeyActive = true;
+    effectKeyCommand = command;
+    effectParamCommand = -1;
+    effectParamIndex = 0;
+    return false;
+}
+
+void TrackerGrid::resetEffectEdit()
+{
+    effectKeyActive = false;
+    effectKeyCommand = -1;
+    effectParamCommand = -1;
+    effectParamIndex = 0;
+}
+
+void TrackerGrid::announceEffectParameter(int command, const juce::String& valueText)
+{
+    const auto& params = effectParameters(command);
+    if (params.empty() || !onStatus)
+        return;
+
+    const auto& param = params[static_cast<size_t>(effectParamIndex)];
+    onStatus(FrankensteinAudioProcessor::commandName(command).toUpperCase() + "     " + param.name + "  ["
+             + juce::String(effectParamIndex + 1) + " of " + juce::String(static_cast<int>(params.size())) + "]"
+             + (valueText.isNotEmpty() ? "  =  " + valueText : juce::String())
+             + (params.size() > 1 ? "     WHEEL BUTTON: NEXT PARAMETER" : juce::String()));
+}
+
+void TrackerGrid::nextEffectParameter()
+{
+    const auto command = effectCommandForKey(heldEffectKey());
+    const auto& params = effectParameters(command);
+    if (params.empty())
+        return;
+
+    if (command != effectParamCommand)
+    {
+        effectParamCommand = command;
+        effectParamIndex = 0;
+    }
+
+    effectParamIndex = (effectParamIndex + 1) % static_cast<int>(params.size());
+
+    juce::String valueText;
+    if (selectedLine >= 0 && selectedTrack >= 0)
+    {
+        const auto cell = processor.getCell(processor.getCurrentPattern(), selectedTrack, selectedLine);
+        if (cell.command.command == command)
+            valueText = describeEffectValue(command, params[static_cast<size_t>(effectParamIndex)],
+                                            readField(cell.command, params[static_cast<size_t>(effectParamIndex)].field));
+    }
+    announceEffectParameter(command, valueText);
+}
+
+//  Effect key held + wheel over a cell: change the current parameter of that effect on that cell.
+void TrackerGrid::editEffectParameter(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel, int command)
+{
+    int line = 0;
+    int track = -1;
+    if (!hitTestCell(event.getPosition(), line, track) || track < 0)
+        return;
+
+    const auto& params = effectParameters(command);
+    if (params.empty())
+        return;
+
+    if (command != effectParamCommand)
+    {
+        effectParamCommand = command;
+        effectParamIndex = 0;
+    }
+    effectParamIndex = juce::jlimit(0, static_cast<int>(params.size()) - 1, effectParamIndex);
+
+    selectTrack(track);
+    selectedLine = line;
+
+    const auto pattern = processor.getCurrentPattern();
+    auto cell = processor.getCell(pattern, track, line);
+    if (cell.command.command != command)
+    {
+        // The effect was not on this cell yet: it starts from nothing.
+        cell.command = FrankensteinAudioProcessor::CommandCell();
+        cell.command.command = command;
+    }
+
+    const auto& param = params[static_cast<size_t>(effectParamIndex)];
+    const auto direction = wheel.deltaY > 0.0f ? 1 : -1;
+    const auto value = juce::jlimit(param.minimum, param.maximum, readField(cell.command, param.field) + direction * param.step);
+    writeField(cell.command, param.field, value);
+    processor.setCell(pattern, track, line, cell);
+
+    announceEffectParameter(command, describeEffectValue(command, param, value));
     repaint();
     if (onCellSelected)
         onCellSelected(selectedLine, selectedTrack);
@@ -421,6 +636,13 @@ void TrackerGrid::paint(juce::Graphics& g)
 
 void TrackerGrid::mouseDown(const juce::MouseEvent& event)
 {
+    // With an effect key held, the wheel button steps to the next parameter of that effect.
+    if (event.mods.isMiddleButtonDown() && heldEffectKey() != 0)
+    {
+        nextEffectParameter();
+        return;
+    }
+
     int line = 0;
     int track = -1;
     if (!hitTestCell(event.getPosition(), line, track))
@@ -485,8 +707,16 @@ void TrackerGrid::mouseWheelMove(const juce::MouseEvent& event, const juce::Mous
 {
     // A plain wheel scrolls the lines (the viewport around the grid does it).
     // Shift+wheel changes the note of the cell under the mouse, Ctrl+wheel its slice.
+    // With an effect key (1 to 9) held, the wheel edits that effect's parameter instead.
     if (!(event.mods.isCtrlDown() || event.mods.isCommandDown() || event.mods.isShiftDown()))
     {
+        if (const auto key = heldEffectKey(); key != 0)
+        {
+            editEffectParameter(event, wheel, effectCommandForKey(key));
+            return;
+        }
+
+        resetEffectEdit();        // no key down: forget a release that was missed
         juce::Component::mouseWheelMove(event, wheel);
         return;
     }
@@ -1070,7 +1300,10 @@ FrankensteinAudioProcessorEditor::FrankensteinAudioProcessorEditor(FrankensteinA
     fitAutoButton.setColour(juce::TextButton::textColourOffId, textColour);
     addAndMakeVisible(fitAutoButton);
     setupLabel(hotkeyLabel, "KEYS   1-9 quick effects (1 glide 2 vibrato 3 arp 4 roll 5 delay 6 cut 7 stretch 8 retrigger 9 reverse)   Enter write   Del delete note   Ctrl+C / Ctrl+V copy / paste   Wheel scroll   Ctrl+Wheel slice");
-    setupLabel(footerLabel, "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: slice    SHIFT + WHEEL: transpose    RIGHT CLICK: clear cell");
+    defaultFooter = "CLICK: highlight line    DOUBLE CLICK: write / clear note    WHEEL: scroll    SHIFT + WHEEL: transpose    CTRL + WHEEL: slice    "
+                    "HOLD 1-9 + WHEEL: edit effect    + WHEEL BUTTON: next parameter    RIGHT CLICK: clear cell";
+    setupLabel(footerLabel, defaultFooter);
+    grid.onStatus = [this](const juce::String& text) { showFooterMessage(text); };
 
     runButton.setClickingTogglesState(true);
     runButton.setColour(juce::TextButton::buttonColourId, panelRaised);
@@ -2421,6 +2654,20 @@ void FrankensteinAudioProcessorEditor::chooseSampleFile()
     });
 }
 
+void FrankensteinAudioProcessorEditor::showFooterMessage(const juce::String& text)
+{
+    footerLabel.setText(text, juce::dontSendNotification);
+    const auto token = ++footerToken;
+
+    // Back to the usual hints a few seconds after the last change.
+    juce::Component::SafePointer<FrankensteinAudioProcessorEditor> safeThis(this);
+    juce::Timer::callAfterDelay(3500, [safeThis, token]
+    {
+        if (safeThis != nullptr && safeThis->footerToken == token)
+            safeThis->footerLabel.setText(safeThis->defaultFooter, juce::dontSendNotification);
+    });
+}
+
 bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
     const auto code = key.getKeyCode();
@@ -2442,32 +2689,17 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
             return grid.pasteToSelectedCell();
     }
 
-    // Number keys pick a command and write it to the highlighted line, in the
-    // order the command list is built in.
-    const auto commandFromKey = [&](juce::juce_wchar ch) -> int
-    {
-        switch (ch)
-        {
-            case '1': return FrankensteinAudioProcessor::CmdPitchSlide;
-            case '2': return FrankensteinAudioProcessor::CmdVibrato;
-            case '3': return FrankensteinAudioProcessor::CmdArpeggio;
-            case '4': return FrankensteinAudioProcessor::CmdRoll;
-            case '5': return FrankensteinAudioProcessor::CmdDelay;
-            case '6': return FrankensteinAudioProcessor::CmdCut;
-            case '7': return FrankensteinAudioProcessor::CmdStretch;
-            case '8': return FrankensteinAudioProcessor::CmdRetrigger;
-            case '9': return FrankensteinAudioProcessor::CmdReverse;
-            default:  return -1;
-        }
-    };
-
     //  1-9 pick a command and write it to the line; the rest are in the list,
     //  reachable with the up and down arrows.
     if (character >= '1' && character <= '9')
     {
-        const auto command = commandFromKey(character);
+        const auto command = effectCommandForKey(character);
         if (command < 0)
             return false;
+
+        // Holding the key repeats it; only the first press writes the effect.
+        if (grid.effectKeyRepeat(command))
+            return true;
 
         commandBox.setSelectedId(command + 1, juce::sendNotification);
         commitCommand();
@@ -2494,8 +2726,11 @@ bool FrankensteinAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
     return false;
 }
 
+//  An effect key was let go: the next time it is held, editing starts at the first parameter.
 bool FrankensteinAudioProcessorEditor::keyStateChanged(bool)
 {
+    if (heldEffectKey() == 0)
+        grid.resetEffectEdit();
     return false;
 }
 
